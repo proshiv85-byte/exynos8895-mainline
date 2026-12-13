@@ -1,5 +1,5 @@
 #!/bin/sh
-# Pack shim+kernel, install the modules and flash BOOT (sda7) on a phone
+# Pack shim+kernel, install the modules and flash BOOT on a phone
 # running Linux and reachable over ssh (PHONE=host, default 172.16.42.1),
 # reboot into it and wait until ssh answers again.
 # DEV_RECOVERY=1 (default) makes every reset of the new kernel boot TWRP.
@@ -15,8 +15,11 @@ tar -C out/modules/lib -c modules/$KREL | $PH "rm -rf /usr/lib/modules/$KREL && 
 for f in out/firmware/*.fw; do
 	[ -f "$f" ] && $PH "mkdir -p /usr/lib/firmware && cat > /usr/lib/firmware/${f##*/}" < "$f" && echo "firmware ${f##*/} installed"
 done
+# BOOT by its GPT name on the internal UFS (sda), not an SD card's BOOT
+B=/dev/$($PH "for u in /sys/block/sda/sda*/uevent; do grep -qx PARTNAME=BOOT \$u && sed -n s/^DEVNAME=//p \$u; done; true")
+[ "$B" != /dev/ ] || { echo "BOOT partition not found on sda"; exit 1; }
 $PH "cat > /tmp/b.img" < out/boot-mainline.img
-$PH "dd if=/tmp/b.img of=/dev/sda7 bs=1M conv=fsync 2>/dev/null; [ \$(head -c $SIZE /dev/sda7 | sha256sum | cut -c1-64) = $SUM ] && echo verified"
+$PH "dd if=/tmp/b.img of=$B bs=1M conv=fsync 2>/dev/null; [ \$(head -c $SIZE $B | sha256sum | cut -c1-64) = $SUM ] && echo verified $B"
 [ "${NOREBOOT:-0}" = 1 ] && exit 0
 $PH "(sleep 1; reboot) >/dev/null 2>&1 &"
 sleep 15

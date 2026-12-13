@@ -1,4 +1,4 @@
-dream2lte: software ISP low light, colour, speed and defect pixels
+exynos8895: software ISP low light, colour, speed and defect pixels
 
 - AGC: where the sensor has a VBLANK control, let the exposure grow to
   twice the nominal frame time (frame rate down to half, 15 fps) in low
@@ -33,7 +33,7 @@ index 359692d..c2b85fe 100644
  	 * exposure changes have been applied.
  	 */
 -	static constexpr uint32_t kStatPerNumFrames = 4;
-+	/* dream2lte: 2 (was 4), the sensors' control delay, for a faster AGC */
++	/* exynos8895: 2 (was 4), the sensors' control delay, for a faster AGC */
 +	static constexpr uint32_t kStatPerNumFrames = 2;
  
  	bool isValid() const { return sharedStats_.fd().isValid(); }
@@ -48,7 +48,7 @@ index a13a755..9f5baa3 100644
   */
 -static constexpr float kExpProportionalGain = 0.04;
 +/*
-+ * dream2lte: 0.5, with statistics every second frame (the sensors' control
++ * exynos8895: 0.5, with statistics every second frame (the sensors' control
 + * delay, so each correction sees the effect of the previous one): about a
 + * second from a 16x error instead of more than ten.
 + */
@@ -59,7 +59,7 @@ index a13a755..9f5baa3 100644
   * scene changes dramatically.
   */
 -static constexpr float kExpMaxStep = 0.15;
-+static constexpr float kExpMaxStep = 1.0;	/* dream2lte: up to 2x up */
++static constexpr float kExpMaxStep = 1.0;	/* exynos8895: up to 2x up */
 +static constexpr float kExpMinStep = -0.5;	/* and to half down */
 +
 +/* Digital gain, in the debayering, once exposure and analogue gain are maxed */
@@ -165,7 +165,7 @@ index a13a755..9f5baa3 100644
  	float exposureMSV = (denom == 0 ? 0 : static_cast<float>(num) / denom);
 +
 +	/*
-+	 * dream2lte: protect highlights. The MSV follows the bulk of the
++	 * exynos8895: protect highlights. The MSV follows the bulk of the
 +	 * image: a dark room with bright lights in it got the maximum exposure
 +	 * and the lights clipped to white. Past 1 % of the image near clipping
 +	 * do not brighten, past 4 % darken.
@@ -336,7 +336,7 @@ index 73b4617..ac27419 100644
  		cfg.size = formats.begin()->second[0].max;
  
 +		/*
-+		 * dream2lte: a viewfinder or video stream defaults to the
++		 * exynos8895: a viewfinder or video stream defaults to the
 +		 * largest sensor mode up to about 4 MP (the binned modes,
 +		 * 30 fps) rather than full resolution, which the software ISP
 +		 * and the applications cannot keep up with.
@@ -379,7 +379,7 @@ index 3414c8c..f18fd14 100644
  	width_ = inputCfg.size.width;
  	height_ = inputCfg.size.height;
  
-+	/* dream2lte: defect pixel correction, for 10 bit raw */
++	/* exynos8895: defect pixel correction, for 10 bit raw */
 +	const BayerFormat bayer = BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
 +	dpcEnabled_ = !getenv("LIBCAMERA_NO_DPC") && bayer.bitDepth == 10 &&
 +		      (bayer.packing == BayerFormat::Packing::CSI2 ||
@@ -632,7 +632,7 @@ index ca87598..f954993 100644
  	rb.type = bufferType_;
  	rb.memory = memoryType;
 +	/*
-+	 * dream2lte: cached capture buffers where the driver allows it. CPU
++	 * exynos8895: cached capture buffers where the driver allows it. CPU
 +	 * readers (the software ISP) are much faster; vb2 syncs the caches at
 +	 * dequeue and around dma-buf CPU access.
 +	 */

@@ -17,7 +17,7 @@
 # home directory is ARMtix's curated overlay with the mainline fixes, plus
 # the session choice (~/.config/armtix-session, default plasma).
 #
-# Output: $OUTDIR/ARMtix-dream2lte-mainline-kde-<date>.zip
+# Output: $OUTDIR/ARMtix-exynos8895-mainline-kde-<date>.zip
 set -euo pipefail
 TOP="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$TOP"
@@ -27,7 +27,7 @@ CHROOT=${CHROOT:-/home/armtix/kde-build/root}
 KERNEL_FROM=${KERNEL_FROM:-$TOP/out/twrp-zip-refresh/armtix}
 OUTDIR=${OUTDIR:-$ARTIXP/work/deploy-kde}
 DATE=$(date +%Y%m%d)
-OUT=$OUTDIR/ARMtix-dream2lte-mainline-kde-$DATE.zip
+OUT=$OUTDIR/ARMtix-exynos8895-mainline-kde-$DATE.zip
 STAGE=$TOP/out/twrp-zip-kde
 SSH=(ssh -o ConnectTimeout=10 ${SSH_EXTRA:-} "$TARGET")
 

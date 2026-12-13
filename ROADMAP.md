@@ -1,4 +1,4 @@
-# What's next for the dream2lte mainline kernel
+# What's next for the Exynos 8895 mainline kernel
 
 The things still missing or incomplete, roughly in the order I'd do them.
 "Effort" is a guess: **S** = an evening, **M** = a day or two, **L** = many

@@ -1,6 +1,7 @@
 #!/sbin/sh
-# ARMtix (Artix Linux aarch64) installer for Samsung Galaxy S8+ Exynos
-# (SM-G955F, dream2lte), mainline kernel. Run from TWRP: Install -> this zip.
+# ARMtix (Artix Linux aarch64) installer for the Samsung Galaxy S8+ Exynos
+# (SM-G955F), mainline kernel; the S8 (SM-G950F) and Note 8 (SM-N950F) are
+# accepted too, untested. Run from TWRP: Install -> this zip.
 #
 #  - FORMATS USERDATA (internal storage) as ext4 and installs the
 #    ARMtix root filesystem there, plus the mainline kernel modules. The SD
@@ -34,7 +35,7 @@ cleanup() {
 abort() { ui " "; ui "!!! ERROR: $*"; ui "!!! Nothing was changed after this point."; cleanup; exit 1; }
 
 ui "=============================================="
-ui "  ARMtix Linux for Galaxy S8+ (dream2lte)"
+ui "  ARMtix Linux for the Galaxy S8 / S8+ / Note 8"
 ui "  mainline kernel"
 ui "=============================================="
 
@@ -53,8 +54,12 @@ ui "Build: ${BUILD_DATE:-?}  kernel ${KERNEL_VERSION:-?}"
 BL=$(getprop ro.boot.bootloader)
 [ -z "$BL" ] && BL=$(getprop ro.bootloader)
 case "$BL" in
-	G955F*) ui "Device: SM-G955F ($BL)" ;;
-	*) abort "this zip is only for the Galaxy S8+ Exynos (SM-G955F); bootloader is '$BL'" ;;
+	G955F*) ui "Device: Galaxy S8+, SM-G955F ($BL)" ;;
+	G950F*|N950F*)
+		ui "Device: ${BL%%X*} ($BL)"
+		ui "  WARNING: only tested on the S8+. The firmware is copied by the"
+		ui "  S8+ file names, some may be missing on this model." ;;
+	*) abort "this zip is for the Galaxy S8, S8+ and Note 8 Exynos (SM-G950F, SM-G955F, SM-N950F); bootloader is '$BL'" ;;
 esac
 BOOT=$(readlink -f /dev/block/by-name/BOOT)
 RECOVERY=$(readlink -f /dev/block/by-name/RECOVERY)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract the Samsung DTBH image (dt.img) from a dream2lte boot.img.
+"""Extract the Samsung DTBH image (dt.img) from a Samsung boot.img (Galaxy S8, S8+, Note 8).
 
 S-Boot needs a valid DTBH in the boot image even though the mainline shim
 ignores it: take it from the boot image of your current (vendor) kernel.

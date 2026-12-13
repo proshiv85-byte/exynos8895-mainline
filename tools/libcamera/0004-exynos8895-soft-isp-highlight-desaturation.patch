@@ -1,4 +1,4 @@
-dream2lte: software ISP highlight desaturation
+exynos8895: software ISP highlight desaturation
 
 The white balance (and digital) gains push red and blue past 1.0 before
 green; each channel was clamped on its own and the CCM then mixed the

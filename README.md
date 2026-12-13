@@ -1,7 +1,12 @@
-# dream2lte-mainline
+# exynos8895-mainline
 
-Mainline Linux for the **Samsung Galaxy S8+ (SM-G955F, "dream2lte", Exynos 8895)**,
+Mainline Linux for the **Samsung Galaxy S8, S8+ and Note 8 (Exynos 8895)**,
 made for the [ARMtix (Artix Linux) port](https://github.com/proshiv85-byte/armtix-on-s8plus).
+One kernel and one boot image for all three: the boot shim picks the device
+tree for the phone it boots on. It is developed and tested on the **S8+
+(SM-G955F, "dream2lte")**; the **S8 (SM-G950F, "dreamlte")** and the **Note 8
+(SM-N950F, "greatlte")** are **untested** (I only have an S8+), see
+[Other phones](#other-phones-s8-note-8).
 
 > [!NOTE]
 > **Almost all of the hardware works** (see the table below). Still missing:
@@ -11,18 +16,16 @@ made for the [ARMtix (Artix Linux) port](https://github.com/proshiv85-byte/armti
 
 The kernel is current mainline (7.3 and the start of the 7.4 merge window, the
 commit in [`patches/BASE`](patches/BASE)) plus the patches in [`patches/`](patches/).
-It boots the ARMtix root filesystem from the internal UFS (the USERDATA partition, `sda27` on most units, `sda28` on some).
-
-The same boot image also carries device trees for the **Galaxy S8 (SM-G950F,
-"dreamlte")** and the **Note 8 (SM-N950F, "greatlte")**; the shim picks the
-one for the phone it boots on. Those two are **untested** (I only have an
-S8+), see [Other phones](#other-phones-s8-note-8).
+It boots the ARMtix root filesystem from the internal UFS (the USERDATA
+partition, found by its GPT name).
 
 ## Status
 
+As tested on the S8+:
+
 | Hardware | State |
 |---|---|
-| CPUs (8 cores), RAM (3.5 GB usable) | works, idle cores are powered down |
+| CPUs (8 cores), RAM (the banks S-Boot reports: 3.5 GB usable on the S8+) | works, idle cores are powered down |
 | CPU frequency scaling | works: A53 455–1690 MHz, Mongoose 741–2314 MHz, via the APM firmware (needs the DVFS plugin, see below) |
 | GPU (Mali-G71 MP20) | works: `panfrost` + Mesa (OpenGL ES 3.1, OpenGL 3.1, reported as 3.3 for apps, see Rootfs notes), DVFS 260–546 MHz, sway renders on it |
 | WiFi (BCM4361) | works: scan and connect, 2.4 + 5 GHz, via `brcmfmac` (needs the Samsung firmware, see below) |
@@ -117,8 +120,8 @@ S8+), see [Other phones](#other-phones-s8-note-8).
   drain (`V4L2_DEC_CMD_START`) for loops and seeks
 - audio: an ABOX driver (`snd-soc-exynos8895-abox`) that boots the vendor
   Calliope firmware on the ABOX Cortex-A7, talks its IPC protocol and plays
-  through RDMA0 and the mixer to UAIF0 (or UAIF4); the dream2lte sound card
-  with the CS47L93 codec on SPI (headphones on HPOUT2, FLL1 from a 26 MHz
+  through RDMA0 and the mixer to UAIF0 (or UAIF4); the sound card of the three
+  phones (`dream_cs47l93`, ALSA card `dream`) with the CS47L93 codec on SPI (headphones on HPOUT2, FLL1 from a 26 MHz
   MCLK1 out of the SoC's XCLKOUT, hence the Exynos8895 variant of
   `exynos-clkout`); ABOX, its SysMMU and power domain in the DT. A MAX98506
   loudspeaker amplifier on UAIF4 (pins gph3-0..3, not the vendor DT's
@@ -188,7 +191,7 @@ and one DTB per phone. It
    (`androidboot.bootloader=G955F...` in the bootargs of the DTB S-Boot
    passes: G955 S8+, G950 S8, N950 Note 8; the S8+ one if there is none),
 5. fills in from S-Boot's DTB: the RAM banks (4 or 6 GB), the boot mode
-   (`androidboot.mode=`, into `/chosen/dream2lte,sboot-mode`, or `none`), and
+   (`androidboot.mode=`, into `/chosen/samsung,sboot-mode`, or `none`), and
    a real boot.img ramdisk (S-Boot loads it to `0x89000000`; the zero-filled
    dummy ramdisk of our own boot images is left alone),
 6. with `LZ4=1`, carries the Image LZ4-compressed (legacy format, `lz4 -l`)
@@ -210,7 +213,9 @@ other fields are the same on all three phones), so
 revisions 0–255, which every S8, S8+ and Note 8 accepts.
 
 Otherwise the DTB passed by S-Boot is ignored, the kernel command line is
-built in. A small initramfs mounts the USERDATA partition (found by its GPT name) and switches to `/sbin/init`.
+built in. A small initramfs mounts the USERDATA partition (found by its GPT
+name) and switches to `/sbin/init`; `root=` and `init=` on the command line
+override both.
 
 **Off-mode charging:** plugging a charger into the powered-off phone powers
 it on with the boot mode `charger`. The initramfs then runs
@@ -239,9 +244,9 @@ phone.** What differs:
   [`tools/sensorhub`](tools/sensorhub)). No S Pen driver yet, and the rear
   cameras (dual, with another OIS controller) are left off.
 
-The ARMtix zip copies the firmware from the phone's own VENDOR partition at
-install, but by the S8+ file names (e.g. WiFi's `nvram.txt_r02j_b0`), which
-may differ on the others. Feedback from S8 and Note 8 owners is welcome;
+The ARMtix zip accepts the S8 and the Note 8 (with a warning) and copies the
+firmware from the phone's own VENDOR partition at install, but by the S8+
+file names (e.g. WiFi's `nvram.txt_r02j_b0`), which may differ on the others. Feedback from S8 and Note 8 owners is welcome;
 keep TWRP and a backup of BOOT at hand.
 
 ## Building
@@ -250,7 +255,7 @@ Needs an `aarch64-linux-gnu-` cross toolchain, `dtc`, python3 and a static
 aarch64 busybox (e.g. from the Alpine `busybox-static` package).
 
 ```sh
-tools/get-linux.sh                     # mainline at patches/BASE + patches
+tools/get-linux.sh                     # mainline at patches/BASE + patches (branch exynos8895)
 BUSYBOX=/path/to/busybox.static ./build.sh
 tools/extract-dtbh.py your-current-boot.img backup/dt-4.4.img
 DEV_RECOVERY=0 make -C shim
@@ -330,7 +335,8 @@ PH="ssh root@172.16.42.1" tools/mesa-g71/build.sh install
 The WiFi firmware is Samsung's and comes from the phone's vendor partition
 (`/vendor/etc/wifi`). Which files fit depends on the WiFi module; the vendor
 kernel prints its choice (`dhd_bus_download_firmware: firmware path=...`).
-For the SM-G955F used here it is the B0 firmware with the `r02j` NVRAM:
+For the S8+ (SM-G955F) used here it is the B0 firmware with the `r02j`
+NVRAM (the S8 and Note 8 may need others):
 
 ```sh
 cd /usr/lib/firmware/brcm
@@ -343,7 +349,7 @@ The `_b2` firmware loads but never starts on this module.
 
 ## ARMtix TWRP zip
 
-The easiest way to try it: `ARMtix-dream2lte-mainline-*.zip` from the
+The easiest way to try it: `ARMtix-exynos8895-mainline-*.zip` from the
 [ARMtix releases](https://github.com/proshiv85-byte/armtix-on-s8plus/releases),
 flashed from TWRP. It **erases internal storage** (USERDATA), installs ARMtix
 with this kernel and flashes BOOT. The zip has no Samsung blobs: its
@@ -363,12 +369,15 @@ theme). Needs a checkout of the ARMtix project (`ARTIXP`, default
 `~/work/artixp`):
 
 ```sh
-tools/make-twrp-zip.sh [root@172.16.42.1]   # -> out/ARMtix-dream2lte-mainline-<date>.zip
+tools/make-twrp-zip.sh [root@172.16.42.1]   # -> out/ARMtix-exynos8895-mainline-<date>.zip
 ```
 
 ## Flashing
 
-**Back up your BOOT partition first** (`dd if=/dev/block/sda7 of=...` in TWRP).
+**Back up your BOOT partition first** (`dd if=/dev/block/by-name/BOOT of=...`
+in TWRP).
+
+Both scripts find BOOT by its GPT name on the internal UFS.
 
 - from TWRP: `tools/flash-twrp.sh` (adb)
 - from a running Linux on the phone: `tools/flash-ssh.sh` (also installs the
@@ -378,7 +387,7 @@ tools/make-twrp-zip.sh [root@172.16.42.1]   # -> out/ARMtix-dream2lte-mainline-<
   `DEV_RECOVERY=1` unless told otherwise, so a crash or reset of the new
   kernel lands in TWRP; with `DEV_RECOVERY=0` resets reboot normally
 
-To go back, write your old boot image to `sda7` from TWRP.
+To go back, write your old boot image to BOOT from TWRP.
 
 ## Rootfs notes (ARMtix)
 
@@ -451,6 +460,8 @@ ARMtix was made for the 4.4 kernel. To run the same rootfs on both kernels:
 ## Development
 
 `DEV=1 ./build.sh` builds with a verbose log and the init wrapper. Kernel
+work happens on the `exynos8895` branch of `linux/`; `tools/export-patches.sh`
+writes it to `patches/`. Kernel
 messages survive resets in ramoops at `0x92000000`, the same place as the
 vendor kernel's pstore, so TWRP shows the last mainline log as
 `/sys/fs/pstore/pmsg-ramoops-0` (`tools/getlog.sh`). `tools/i2c`, `tools/devmem`

@@ -1,0 +1,268 @@
+From e1255b4f6710b06eef0b308e908608e41914832d Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Sun, 13 Dec 2026 17:02:41 +0200
+Subject: [PATCH 92/94] ASoC: samsung: rename the dream2lte card for the whole
+ S8 family
+
+The Galaxy S8, S8+ and Note 8 share the audio path (ABOX, CS47L93 codec,
+MAX98506 amplifier) and the device tree node is in the common dtsi, so
+the card is not specific to the S8+ (dream2lte). Name it after the
+family and its codec: dream_cs47l93.c, compatible "samsung,dream-audio",
+card "dream".
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../dts/exynos/exynos8895-dream-common.dtsi   |  2 +-
+ sound/soc/samsung/Kconfig                     |  9 +-
+ sound/soc/samsung/Makefile                    |  4 +-
+ .../samsung/{dream2lte.c => dream_cs47l93.c}  | 88 +++++++++----------
+ 4 files changed, 52 insertions(+), 51 deletions(-)
+ rename sound/soc/samsung/{dream2lte.c => dream_cs47l93.c} (60%)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+index 5b63d1bb8..1c1364fca 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+@@ -138,7 +138,7 @@ gnss_if@ffc00000 {
+ 	};
+ 
+ 	sound {
+-		compatible = "samsung,dream2lte-audio";
++		compatible = "samsung,dream-audio";
+ 		samsung,cpu = <&abox>;
+ 		samsung,codec = <&codec>;
+ 		samsung,speaker-amp = <&speaker_amp>;
+diff --git a/sound/soc/samsung/Kconfig b/sound/soc/samsung/Kconfig
+index fbf27a08b..8873a2d78 100644
+--- a/sound/soc/samsung/Kconfig
++++ b/sound/soc/samsung/Kconfig
+@@ -157,13 +157,14 @@ config SND_SOC_SAMSUNG_EXYNOS8895_ABOX
+ 	  playback. It boots the vendor Calliope firmware on the ABOX CPU,
+ 	  which runs the audio DMA.
+ 
+-config SND_SOC_SAMSUNG_DREAM2LTE
+-	tristate "Sound card for the Galaxy S8+ (dream2lte)"
++config SND_SOC_SAMSUNG_DREAM_CS47L93
++	tristate "Sound card for the Galaxy S8, S8+ and Note 8"
+ 	depends on SND_SOC_SAMSUNG_EXYNOS8895_ABOX && MFD_CS47L92 && I2C
+ 	select SND_SOC_CS47L92
+ 	select SND_SOC_MAX98506
+ 	help
+-	  Say Y or M to add the sound card of the Samsung Galaxy S8+:
+-	  ABOX playback to the CS47L93 codec.
++	  Say Y or M to add the sound card of the Samsung Galaxy S8, S8+
++	  and Note 8: ABOX playback to the CS47L93 codec (headphones) and
++	  the MAX98506 amplifier (loudspeaker).
+ 
+ endif #SND_SOC_SAMSUNG
+diff --git a/sound/soc/samsung/Makefile b/sound/soc/samsung/Makefile
+index 9f573ad77..34ce6a529 100644
+--- a/sound/soc/samsung/Makefile
++++ b/sound/soc/samsung/Makefile
+@@ -26,7 +26,7 @@ snd-soc-odroid-y := odroid.o
+ snd-soc-arndale-y := arndale.o
+ snd-soc-tm2-wm5110-y := tm2_wm5110.o
+ snd-soc-exynos8895-abox-y := exynos8895-abox.o
+-snd-soc-dream2lte-y := dream2lte.o
++snd-soc-dream-cs47l93-y := dream_cs47l93.o
+ snd-soc-aries-wm8994-y := aries_wm8994.o
+ snd-soc-midas-wm1811-y := midas_wm1811.o
+ 
+@@ -43,6 +43,6 @@ obj-$(CONFIG_SND_SOC_ODROID) += snd-soc-odroid.o
+ obj-$(CONFIG_SND_SOC_ARNDALE) += snd-soc-arndale.o
+ obj-$(CONFIG_SND_SOC_SAMSUNG_TM2_WM5110) += snd-soc-tm2-wm5110.o
+ obj-$(CONFIG_SND_SOC_SAMSUNG_EXYNOS8895_ABOX) += snd-soc-exynos8895-abox.o
+-obj-$(CONFIG_SND_SOC_SAMSUNG_DREAM2LTE) += snd-soc-dream2lte.o
++obj-$(CONFIG_SND_SOC_SAMSUNG_DREAM_CS47L93) += snd-soc-dream-cs47l93.o
+ obj-$(CONFIG_SND_SOC_SAMSUNG_ARIES_WM8994) += snd-soc-aries-wm8994.o
+ obj-$(CONFIG_SND_SOC_SAMSUNG_MIDAS_WM1811) += snd-soc-midas-wm1811.o
+diff --git a/sound/soc/samsung/dream2lte.c b/sound/soc/samsung/dream_cs47l93.c
+similarity index 60%
+rename from sound/soc/samsung/dream2lte.c
+rename to sound/soc/samsung/dream_cs47l93.c
+index 41322f633..e2559f1a9 100644
+--- a/sound/soc/samsung/dream2lte.c
++++ b/sound/soc/samsung/dream_cs47l93.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Galaxy S8+ (dream2lte) sound card: ABOX UAIF0 -> CS47L93 AIF1 for the
++ * Galaxy S8, S8+ and Note 8 sound card: ABOX UAIF0 -> CS47L93 AIF1 for the
+  * headphones, UAIF4 -> MAX98506 for the loudspeaker
+  *
+  * ABOX is the I2S clock master of both. The codec runs SYSCLK at
+@@ -22,7 +22,7 @@
+ #define SYSCLK_RATE	98304000
+ #define MCLK1_RATE	26000000
+ 
+-static int dream2lte_init(struct snd_soc_pcm_runtime *rtd)
++static int dream_init(struct snd_soc_pcm_runtime *rtd)
+ {
+ 	struct snd_soc_component *codec = snd_soc_rtd_to_codec(rtd, 0)->component;
+ 	int ret;
+@@ -49,34 +49,34 @@ SND_SOC_DAILINK_DEFS(uaif,
+ 			   COMP_CODEC(NULL, "max98506-aif1")),
+ 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+ 
+-static struct snd_soc_dai_link dream2lte_dai[] = {
++static struct snd_soc_dai_link dream_dai[] = {
+ 	{
+ 		.name		= "Playback",
+ 		.stream_name	= "Playback",
+ 		.dai_fmt	= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
+ 				  SND_SOC_DAIFMT_CBC_CFC,
+-		.init		= dream2lte_init,
++		.init		= dream_init,
+ 		.playback_only	= 1,
+ 		SND_SOC_DAILINK_REG(uaif),
+ 	},
+ };
+ 
+-static const struct snd_soc_dapm_widget dream2lte_widgets[] = {
++static const struct snd_soc_dapm_widget dream_widgets[] = {
+ 	SND_SOC_DAPM_HP("Headphone", NULL),
+ 	SND_SOC_DAPM_SPK("Speaker", NULL),
+ };
+ 
+-static const struct snd_soc_dapm_route dream2lte_routes[] = {
++static const struct snd_soc_dapm_route dream_routes[] = {
+ 	{ "Headphone", NULL, "HPOUT2L" },
+ 	{ "Headphone", NULL, "HPOUT2R" },
+ 	{ "Speaker", NULL, "SPK" },
+ };
+ 
+-static const char * const dream2lte_outputs[] = { "Headphones", "Speaker" };
+-static SOC_ENUM_SINGLE_EXT_DECL(dream2lte_output_enum, dream2lte_outputs);
+-static enum abox_output dream2lte_output = ABOX_OUTPUT_UAIF4;
++static const char * const dream_outputs[] = { "Headphones", "Speaker" };
++static SOC_ENUM_SINGLE_EXT_DECL(dream_output_enum, dream_outputs);
++static enum abox_output dream_output = ABOX_OUTPUT_UAIF4;
+ 
+-static void dream2lte_set_output(struct snd_soc_card *card,
++static void dream_set_output(struct snd_soc_card *card,
+ 				 enum abox_output output)
+ {
+ 	struct snd_soc_pcm_runtime *rtd =
+@@ -84,7 +84,7 @@ static void dream2lte_set_output(struct snd_soc_card *card,
+ 	struct snd_soc_dapm_context *dapm = snd_soc_card_to_dapm(card);
+ 	bool spk = output == ABOX_OUTPUT_UAIF4;
+ 
+-	dream2lte_output = output;
++	dream_output = output;
+ 	exynos8895_abox_set_output(snd_soc_rtd_to_cpu(rtd, 0), output);
+ 	if (spk) {
+ 		snd_soc_dapm_disable_pin(dapm, "Headphone");
+@@ -96,59 +96,59 @@ static void dream2lte_set_output(struct snd_soc_card *card,
+ 	snd_soc_dapm_sync(dapm);
+ }
+ 
+-static int dream2lte_output_get(struct snd_kcontrol *kcontrol,
++static int dream_output_get(struct snd_kcontrol *kcontrol,
+ 				struct snd_ctl_elem_value *ucontrol)
+ {
+-	ucontrol->value.enumerated.item[0] = dream2lte_output;
++	ucontrol->value.enumerated.item[0] = dream_output;
+ 	return 0;
+ }
+ 
+-static int dream2lte_output_put(struct snd_kcontrol *kcontrol,
++static int dream_output_put(struct snd_kcontrol *kcontrol,
+ 				struct snd_ctl_elem_value *ucontrol)
+ {
+ 	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+ 	unsigned int item = ucontrol->value.enumerated.item[0];
+ 
+-	if (item >= ARRAY_SIZE(dream2lte_outputs))
++	if (item >= ARRAY_SIZE(dream_outputs))
+ 		return -EINVAL;
+-	if (item == dream2lte_output)
++	if (item == dream_output)
+ 		return 0;
+ 
+-	dream2lte_set_output(card, item);
++	dream_set_output(card, item);
+ 	return 1;
+ }
+ 
+-static const struct snd_kcontrol_new dream2lte_controls[] = {
+-	SOC_ENUM_EXT("Output", dream2lte_output_enum,
+-		     dream2lte_output_get, dream2lte_output_put),
++static const struct snd_kcontrol_new dream_controls[] = {
++	SOC_ENUM_EXT("Output", dream_output_enum,
++		     dream_output_get, dream_output_put),
+ };
+ 
+-static int dream2lte_late_probe(struct snd_soc_card *card)
++static int dream_late_probe(struct snd_soc_card *card)
+ {
+-	dream2lte_set_output(card, dream2lte_output);
++	dream_set_output(card, dream_output);
+ 	return 0;
+ }
+ 
+-static struct snd_soc_card dream2lte_card = {
+-	.name			= "dream2lte",
++static struct snd_soc_card dream_card = {
++	.name			= "dream",
+ 	.owner			= THIS_MODULE,
+-	.dai_link		= dream2lte_dai,
+-	.num_links		= ARRAY_SIZE(dream2lte_dai),
+-	.dapm_widgets		= dream2lte_widgets,
+-	.num_dapm_widgets	= ARRAY_SIZE(dream2lte_widgets),
+-	.dapm_routes		= dream2lte_routes,
+-	.num_dapm_routes	= ARRAY_SIZE(dream2lte_routes),
+-	.controls		= dream2lte_controls,
+-	.num_controls		= ARRAY_SIZE(dream2lte_controls),
+-	.late_probe		= dream2lte_late_probe,
++	.dai_link		= dream_dai,
++	.num_links		= ARRAY_SIZE(dream_dai),
++	.dapm_widgets		= dream_widgets,
++	.num_dapm_widgets	= ARRAY_SIZE(dream_widgets),
++	.dapm_routes		= dream_routes,
++	.num_dapm_routes	= ARRAY_SIZE(dream_routes),
++	.controls		= dream_controls,
++	.num_controls		= ARRAY_SIZE(dream_controls),
++	.late_probe		= dream_late_probe,
+ 	.fully_routed		= true,
+ };
+ 
+-static int dream2lte_probe(struct platform_device *pdev)
++static int dream_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+-	struct snd_soc_dai_link *link = &dream2lte_dai[0];
+-	struct snd_soc_card *card = &dream2lte_card;
++	struct snd_soc_dai_link *link = &dream_dai[0];
++	struct snd_soc_card *card = &dream_card;
+ 
+ 	link->cpus->of_node = of_parse_phandle(dev->of_node, "samsung,cpu", 0);
+ 	link->codecs[0].of_node = of_parse_phandle(dev->of_node, "samsung,codec", 0);
+@@ -163,20 +163,20 @@ static int dream2lte_probe(struct platform_device *pdev)
+ 	return devm_snd_soc_register_card(dev, card);
+ }
+ 
+-static const struct of_device_id dream2lte_of_match[] = {
+-	{ .compatible = "samsung,dream2lte-audio" },
++static const struct of_device_id dream_of_match[] = {
++	{ .compatible = "samsung,dream-audio" },
+ 	{ }
+ };
+-MODULE_DEVICE_TABLE(of, dream2lte_of_match);
++MODULE_DEVICE_TABLE(of, dream_of_match);
+ 
+-static struct platform_driver dream2lte_driver = {
++static struct platform_driver dream_driver = {
+ 	.driver = {
+-		.name = "dream2lte-audio",
+-		.of_match_table = dream2lte_of_match,
++		.name = "dream-audio",
++		.of_match_table = dream_of_match,
+ 	},
+-	.probe = dream2lte_probe,
++	.probe = dream_probe,
+ };
+-module_platform_driver(dream2lte_driver);
++module_platform_driver(dream_driver);
+ 
+ MODULE_DESCRIPTION("Galaxy S8+ sound card");
+ MODULE_LICENSE("GPL");

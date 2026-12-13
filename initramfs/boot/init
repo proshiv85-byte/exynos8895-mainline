@@ -1,24 +1,25 @@
 #!/bin/busybox sh
-# dream2lte mainline: mount the ARMtix root filesystem and switch to it.
-# d2l.root=<dev> and d2l.init=<path> on the command line override the defaults.
+# Mainline initramfs: mount the root filesystem on USERDATA and switch to it.
+# root=<dev> and init=<path> on the command line override the defaults (the
+# kernel itself ignores both when it has an initramfs).
 /bin/busybox --install -s /bin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 
-log() { echo "d2l-initramfs: $*" > /dev/kmsg; }
+log() { echo "initramfs: $*" > /dev/kmsg; }
 
 root=
 init=/sbin/init
 for arg in $(cat /proc/cmdline); do
 	case $arg in
-	d2l.root=*) root=${arg#*=} ;;
-	d2l.init=*) init=${arg#*=} ;;
+	root=*) root=${arg#*=} ;;
+	init=*) init=${arg#*=} ;;
 	esac
 done
 
 # The root is the USERDATA partition, found by its GPT name: its sdaN differs
-# between S8+ units (sda27 on most, sda28 on some UFS layouts).
+# between models and even between units of one model.
 find_userdata() {
 	for u in /sys/class/block/*/uevent; do
 		if grep -qx 'PARTNAME=USERDATA' "$u" 2>/dev/null; then
@@ -32,7 +33,7 @@ find_userdata() {
 # S-Boot's boot mode, copied into the DTB by the boot shim: "charger" when
 # plugging in a cable powered the phone on. Charge without booting then,
 # until the power key is held (boot) or the cable is unplugged (power off).
-mode=$(tr '\0' '\n' < /proc/device-tree/chosen/dream2lte,sboot-mode 2>/dev/null | head -n 1)
+mode=$(tr '\0' '\n' < /proc/device-tree/chosen/samsung,sboot-mode 2>/dev/null | head -n 1)
 log "S-Boot boot mode: ${mode:-unknown}"
 if [ "$mode" = charger ] && [ -x /bin/chgmode ]; then
 	for c in /sys/class/vtconsole/vtcon*/bind; do echo 0 > "$c"; done 2>/dev/null
@@ -46,10 +47,10 @@ if [ -z "$root" ]; then
 		sleep 0.1
 	done
 	if [ -z "$root" ]; then
-		log "USERDATA partition not found, trying /dev/sda27"
-		root=/dev/sda27
+		log "USERDATA partition not found"
+	else
+		log "root: $root"
 	fi
-	log "root: $root"
 fi
 
 for i in $(seq 1 100); do

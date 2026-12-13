@@ -53,7 +53,9 @@ start() {
 		echo 0x0200 > bcdUSB 2>&1
 		mkdir -p strings/0x409
 		echo "ARMtix" > strings/0x409/manufacturer
-		echo "ARMtix dream2lte" > strings/0x409/product
+		# product: the phone's model from the device tree
+		m=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null)
+		echo "ARMtix ${m:-phone}" > strings/0x409/product
 		# USB serial = the phone serial number from the bootloader
 		sed -n "s/.*androidboot.serialno=\([^ ]*\).*/\1/p" /proc/cmdline > strings/0x409/serialnumber
 

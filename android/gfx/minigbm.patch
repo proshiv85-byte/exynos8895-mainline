@@ -7,7 +7,7 @@ index 1f83196..b7cab50 100644
  		return NULL;
  
 +	/*
-+	 * dream2lte: the first opener of a card node becomes DRM master; gralloc
++	 * exynos8895: the first opener of a card node becomes DRM master; gralloc
 +	 * only allocates, so give master up for the hwcomposer.
 +	 */
 +	drmDropMaster(fd);
@@ -22,7 +22,7 @@ index 1f83196..b7cab50 100644
 -	// Try render nodes...
 -	for (uint32_t i = min_render_node; i < max_render_node; i++) {
 -		drv = init_try_node(i, render_nodes_fmt);
-+	// dream2lte: card nodes first (exynosdrm dumb buffers are not allowed on render nodes)
++	// exynos8895: card nodes first (exynosdrm dumb buffers are not allowed on render nodes)
 +	for (uint32_t i = min_card_node; i < max_card_node; i++) {
 +		drv = init_try_node(i, card_nodes_fmt);
  		if (drv)
@@ -48,7 +48,7 @@ index c166022..9645e79 100644
  	/* HWC wants to use display hardware, but can defer to OpenGL. */
 +#ifdef DRV_EXYNOS_HEAP
 +	/*
-+	 * dream2lte: only the client composition target is scanned out; other
++	 * exynos8895: only the client composition target is scanned out; other
 +	 * buffers stay off the small CMA pool (see exynos_heap.c).
 +	 */
 +	handle_usage(&usage, GRALLOC_USAGE_HW_COMPOSER, &use_flags, BO_USE_TEXTURE);
@@ -88,7 +88,7 @@ index 0000000..570e367
 +++ b/exynos_heap.c
 @@ -0,0 +1,257 @@
 +/*
-+ * exynos (Exynos8895 DECON-F, dream2lte): scanout buffers as exynos-drm dumb
++ * exynos (Exynos8895 DECON-F, Galaxy S8 family): scanout buffers as exynos-drm dumb
 + * buffers, everything else from the dma-buf system heap.
 + *
 + * This DECON has no IOMMU, so exynos-drm buffers come from CMA, which is far

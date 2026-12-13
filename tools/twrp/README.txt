@@ -1,4 +1,4 @@
-ARMtix Linux (Artix, OpenRC) for Samsung Galaxy S8+ Exynos - SM-G955F "dream2lte"
+ARMtix Linux (Artix, OpenRC) for the Samsung Galaxy S8+ Exynos (SM-G955F)
 Mainline Linux kernel, desktop image (sway, Mali GPU with Mesa panfrost)
 ===============================================================================
 
@@ -6,9 +6,10 @@ Mainline Linux kernel, desktop image (sway, Mali GPU with Mesa panfrost)
     Back up first (TWRP -> Backup). The SD card is not touched.
 
 Requirements
-  - SM-G955F with an unlocked bootloader and TWRP.
+  - SM-G955F with an unlocked bootloader and TWRP. The Galaxy S8 (SM-G950F)
+    and Note 8 (SM-N950F) use the same kernel but are untested.
   - VENDOR must still hold Samsung's vendor files (stock Android 9, ROMs based
-    on it, or an AOSP build for dream2lte using the same blobs): the WiFi,
+    on it, or an AOSP build for the phone using the same blobs): the WiFi,
     Bluetooth, audio and video decoder firmware is copied from it during
     installation. The CPU frequency plugin is taken from the Samsung kernel in
     BOOT (or from TWRP's kernel). This zip contains no Samsung blobs.

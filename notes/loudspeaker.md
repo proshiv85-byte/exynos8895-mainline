@@ -123,7 +123,7 @@ GATE_UAIF4 enabled.
 
 ## Test commands (mainline)
 
-    amixer -c dream2lte cset name=Output Speaker     # or Headphones
+    amixer -c dream cset name=Output Speaker     # or Headphones
     U=$(id -u armtix); E="XDG_RUNTIME_DIR=/run/user/$U"
     S=alsa_output.platform-sound.stereo-fallback
     su armtix -c "$E pactl set-sink-volume $S 70%"

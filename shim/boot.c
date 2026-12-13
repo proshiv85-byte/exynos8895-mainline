@@ -12,7 +12,7 @@
  *   default.
  *
  * dtb_fill():
- *   - /chosen/dream2lte,sboot-mode: S-Boot's androidboot.mode ("charger"
+ *   - /chosen/samsung,sboot-mode: S-Boot's androidboot.mode ("charger"
  *     when a cable powered the phone on), "none", or "no-dtb";
  *   - /memory: the RAM banks S-Boot found (6 GB on the Note 8, 4 GB on the
  *     S8/S8+) into the slots of our memory node, unused ones size 0;
@@ -213,7 +213,7 @@ static int info_fn(void *c, int depth, const volatile u8 *node,
 		} else if (streq(name, "linux,initrd-end")) {
 			in->iend = val;
 			in->iend_len = len;
-		} else if (streq(name, "dream2lte,sboot-mode")) {
+		} else if (streq(name, "samsung,sboot-mode")) {
 			in->mode = val;
 			in->mode_len = len;
 		}

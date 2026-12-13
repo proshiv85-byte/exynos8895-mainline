@@ -49,7 +49,7 @@ cmp -s initramfs/list.txt.new initramfs/list.txt || mv initramfs/list.txt.new in
 rm -f initramfs/list.txt.new
 touch initramfs/$V/init
 
-FRAGS="config/dream2lte.fragment"
+FRAGS="config/exynos8895.fragment"
 [ "${DEV:-0}" = 1 ] && FRAGS="$FRAGS config/dev.fragment"
 echo "CONFIG_INITRAMFS_SOURCE=\"$TOP/initramfs/list.txt\"" > build/local.fragment.new
 cmp -s build/local.fragment.new build/local.fragment ||

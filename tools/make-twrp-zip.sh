@@ -11,7 +11,7 @@
 # firmware is left out; the installer (tools/twrp/update-binary) copies it
 # from the phone's own partitions.
 #
-# Output: out/ARMtix-dream2lte-mainline-<date>.zip
+# Output: out/ARMtix-exynos8895-mainline-<date>.zip
 set -euo pipefail
 TOP="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$TOP"
@@ -19,7 +19,7 @@ TARGET=${1:-root@172.16.42.1}
 ARTIXP=${ARTIXP:-$HOME/work/artixp}
 BUSYBOX=${BUSYBOX:-$ARTIXP/work/initramfs/dl/ex/bin/busybox.static}
 DATE=$(date +%Y%m%d)
-OUT=$TOP/out/ARMtix-dream2lte-mainline-$DATE.zip
+OUT=$TOP/out/ARMtix-exynos8895-mainline-$DATE.zip
 STAGE=$TOP/out/twrp-zip
 CROSS=${CROSS_COMPILE:-aarch64-linux-gnu-}
 SSH=(ssh -o ConnectTimeout=10 "$TARGET")

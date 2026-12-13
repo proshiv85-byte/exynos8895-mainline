@@ -1,4 +1,4 @@
-dream2lte: software ISP steady exposure, local autofocus
+exynos8895: software ISP steady exposure, local autofocus
 
 - AGC: one total exposure (time x analogue x digital gain) scaled by a
   factor and split again (longest time, lowest gain), based on the
@@ -24,7 +24,7 @@ index 7dea735..3e92463 100644
  void Af::startScan(IPAContext &context)
  {
 +	/*
-+	 * dream2lte: climb from where the lens is instead of sweeping the
++	 * exynos8895: climb from where the lens is instead of sweeping the
 +	 * whole range, which swung the picture through far and near focus on
 +	 * every refocus. The first sample is taken where the lens stands.
 +	 */
@@ -195,7 +195,7 @@ index 9f5baa3..f5422fb 100644
 - * that converges smoothly and avoids overshooting near the target.
 - */
 -/*
-- * dream2lte: 0.5, with statistics every second frame (the sensors' control
+- * exynos8895: 0.5, with statistics every second frame (the sensors' control
 - * delay, so each correction sees the effect of the previous one): about a
 - * second from a 16x error instead of more than ten.
 - */
@@ -205,7 +205,7 @@ index 9f5baa3..f5422fb 100644
 - * Maximum multiplicative step per frame, to bound the correction when the
 - * scene changes dramatically.
 - */
--static constexpr float kExpMaxStep = 1.0;	/* dream2lte: up to 2x up */
+-static constexpr float kExpMaxStep = 1.0;	/* exynos8895: up to 2x up */
 -static constexpr float kExpMinStep = -0.5;	/* and to half down */
 -
  /* Digital gain, in the debayering, once exposure and analogue gain are maxed */
@@ -241,7 +241,7 @@ index 9f5baa3..f5422fb 100644
 -	 * Compute a proportional correction factor. The sign of the error
 -	 * determines the direction: positive error means too dark (increase),
 -	 * negative means too bright (decrease).
-+	 * dream2lte: one total exposure (time x analogue x digital gain),
++	 * exynos8895: one total exposure (time x analogue x digital gain),
 +	 * scaled by the factor and split again with the longest exposure
 +	 * time and the lowest gain that reach it. Based on the frame's own
 +	 * values, so it does not matter which earlier change is in effect.
@@ -332,11 +332,11 @@ index 9f5baa3..f5422fb 100644
 +		return;
  
  	/*
--	 * dream2lte: protect highlights. The MSV follows the bulk of the
+-	 * exynos8895: protect highlights. The MSV follows the bulk of the
 -	 * image: a dark room with bright lights in it got the maximum exposure
 -	 * and the lights clipped to white. Past 1 % of the image near clipping
 -	 * do not brighten, past 4 % darken.
-+	 * dream2lte: after a change, skip one statistics period: with the
++	 * exynos8895: after a change, skip one statistics period: with the
 +	 * companion chip the rear sensor applies changes later than its
 +	 * nominal delay, and correcting a frame that does not show the last
 +	 * change yet makes the exposure swing.

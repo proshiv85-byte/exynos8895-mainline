@@ -1,7 +1,7 @@
 #!/usr/bin/openrc-run
 # ARMtix audio: CS47L93 (madera) + Samsung ABOX DSP + MAX98506 speaker amp.
 # Firmware (/vendor/firmware/calliope_*.bin …) is fed by armtix-fwload.
-description="Audio routing (loudspeaker) for dream2lte"
+description="Audio routing (headphones, loudspeaker)"
 
 depend() {
 	need armtix-fwload
@@ -10,21 +10,22 @@ depend() {
 
 start() {
 	ebegin "Setting up audio routing"
-	# mainline kernel: card "dream2lte" (ABOX UAIF0 -> CS47L93 AIF1), only
-	# the headphone output so far
-	if uname -r | grep -q dream2lte; then
+	# mainline kernel (not Samsung's 4.4): card "dream" (ABOX UAIF0 ->
+	# CS47L93 AIF1 for the headphones, UAIF4 -> MAX98506 for the speaker);
+	# start on the headphones
+	case $(uname -r) in 4.4.*) ;; *)
 		for i in $(seq 1 30); do
-			[ -e /proc/asound/dream2lte ] && break
+			[ -e /proc/asound/dream ] && break
 			sleep 0.5
 		done
-		c="amixer -c dream2lte -q cset"
+		c="amixer -c dream -q cset"
 		$c name="Output" Headphones &&
 		$c name="HPOUT2 Digital Switch" on &&
 		$c name="HPOUT2L Input 1" AIF1RX1 &&
 		$c name="HPOUT2R Input 1" AIF1RX2
 		eend $?
-		return
-	fi
+		return ;;
+	esac
 	# no udev rules on this kernel: give the sound devices to group audio
 	chgrp -R audio /dev/snd && chmod 660 /dev/snd/*
 	# the ABOX DSP firmware must be up before the mixer controls work

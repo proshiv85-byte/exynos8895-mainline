@@ -7,7 +7,7 @@ mkdir -p /sys/fs/pstore; mount -t pstore pstore /sys/fs/pstore
 rm -f /sys/fs/pstore/dmesg-ramoops-*
 mount -t tmpfs -o size=1g tmpfs /tmp
 
-log() { echo "D2L: $*" > /dev/kmsg; echo "D2L: $*"; }
+log() { echo "TEST: $*" > /dev/kmsg; echo "TEST: $*"; }
 
 log "=== integrity test: $(uname -r) ==="
 for i in $(seq 1 30); do [ -e /dev/sda27 ] && break; sleep 0.5; done
@@ -44,7 +44,7 @@ R=$(dd if=/dev/sda21 bs=1M iflag=direct 2>/dev/null | sha256sum | cut -c1-64)
 [ "$R" = "$O" ] && log "CACHE RESTORED OK" || log "CACHE RESTORE MISMATCH $R"
 
 dmesg | grep -iE 'ufs|scsi|error|fail|warn|timeout|bug|Unhandled|SError' |
-	grep -vE 'D2L:|populate_vreg|Well-known|clkout|device link' | tail -40 | while read -r l; do log "K: $l"; done
+	grep -vE 'TEST:|populate_vreg|Well-known|clkout|device link' | tail -40 | while read -r l; do log "K: $l"; done
 log "=== test done ==="
 for i in $(seq 10 -1 1); do echo "rebooting to TWRP in $i"; sleep 1; done
 /bin/rbt recovery

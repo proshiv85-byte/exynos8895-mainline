@@ -1,0 +1,28 @@
+From b6125ecd8918598aa59c1ab1c3ebd9b299f508cb Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Sun, 13 Dec 2026 17:02:41 +0200
+Subject: [PATCH 93/94] arm64: dts: exynos8895-dream-common: name the boot mode
+ property samsung,sboot-mode
+
+The boot shim writes S-Boot's boot mode ("charger" and so on) into this
+/chosen property of every board, not only the S8+: name it after
+Samsung's bootloader instead of dream2lte.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+index 1c1364fca..5f6527c56 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+@@ -33,7 +33,7 @@ chosen {
+ 		 * ("charger" when plugging in a cable powered the phone on),
+ 		 * or "none". 32 characters of room.
+ 		 */
+-		dream2lte,sboot-mode = "@D2L-SBOOT-MODE@@@@@@@@@@@@@@@@@";
++		samsung,sboot-mode = "@SBOOT-MODE@@@@@@@@@@@@@@@@@@@@@";
+ 
+ 		framebuffer: framebuffer@cc000000 {
+ 			compatible = "simple-framebuffer";

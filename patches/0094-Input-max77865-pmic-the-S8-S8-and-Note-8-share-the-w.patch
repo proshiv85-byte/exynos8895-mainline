@@ -1,0 +1,27 @@
+From 209db3eea173dc93e35fa0fa4742690247ff473e Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Sun, 13 Dec 2026 17:02:41 +0200
+Subject: [PATCH 94/94] Input: max77865-pmic: the S8, S8+ and Note 8 share the
+ wiring
+
+The haptic motor and the RGB LED are wired the same way on the three
+phones; say so in the header comment.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/input/misc/max77865-pmic.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/input/misc/max77865-pmic.c b/drivers/input/misc/max77865-pmic.c
+index 4e88bb9bf..9c2d81bb1 100644
+--- a/drivers/input/misc/max77865-pmic.c
++++ b/drivers/input/misc/max77865-pmic.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Maxim MAX77865 PMIC block (I2C 0x66): the vibration motor driver and the
+- * RGB notification LED, as wired on the Samsung Galaxy S8+ (dream2lte).
++ * RGB notification LED, as wired on the Samsung Galaxy S8, S8+ and Note 8.
+  *
+  * The haptic block is laid out like the MAX77843's: BIASEN in MAINCTRL1,
+  * MCONFIG with MODE (bit 7), MEN (bit 6) and the PWM divisor. The motor is

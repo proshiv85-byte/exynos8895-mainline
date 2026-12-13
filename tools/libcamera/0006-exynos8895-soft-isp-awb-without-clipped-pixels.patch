@@ -1,4 +1,4 @@
-dream2lte: software ISP white balance without clipped pixels
+exynos8895: software ISP white balance without clipped pixels
 
 Grey world summed every pixel; clipped ones read R = G = B whatever the
 light and pulled the gains to 1. In a dark room lit by bright PC fans
@@ -48,7 +48,7 @@ index 05155c8..a02d41f 100644
  	 */
 -	const uint64_t nPixels = std::accumulate(
 +	/*
-+	 * dream2lte: only pixels with no channel near clipping. Clipped pixels
++	 * exynos8895: only pixels with no channel near clipping. Clipped pixels
 +	 * read R = G = B, neutral whatever the light, and pull the gains to 1:
 +	 * a dark room with bright lights went green, and so did the glow
 +	 * around the lights. Fall back to all pixels if most are clipped.
@@ -74,7 +74,7 @@ index 05155c8..a02d41f 100644
  	} };
  
 +	/*
-+	 * dream2lte: green is the most sensitive channel, no white light needs
++	 * exynos8895: green is the most sensitive channel, no white light needs
 +	 * a red or blue gain below green's. Grey world gives them under
 +	 * coloured light (a dark room lit by pink PC fans: 0.92), which
 +	 * turned the whole picture green, and clipped highlights too (raw
