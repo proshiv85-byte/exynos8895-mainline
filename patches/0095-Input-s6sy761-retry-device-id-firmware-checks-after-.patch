@@ -1,0 +1,82 @@
+From 3ea09c85558d1a9a5c9a218a9f63b6a84400daa8 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 13 Dec 2026 20:20:43 +0000
+Subject: [PATCH 95/97] Input: s6sy761 - retry device id/firmware checks after
+ power on, log failures
+
+On the Galaxy S8 the probe failed silently on some boots while a later
+manual bind worked: the controller can still be booting after the fixed
+140 ms delay. Poll the device ID and firmware integrity for up to ~1 s
+each and report which step failed.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/input/touchscreen/s6sy761.c | 41 ++++++++++++++++++++++-------
+ 1 file changed, 32 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+index 899c179fb..7cf99a567 100644
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -341,16 +341,31 @@ static int s6sy761_hw_init(struct s6sy761_data *sdata,
+ 	u8 buffer[S6SY761_PANEL_ID_SIZE]; /* larger read size */
+ 	int ret;
+ 
++	int tries;
++
+ 	ret = s6sy761_power_on(sdata);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = i2c_smbus_read_i2c_block_data(sdata->client,
+-					    S6SY761_DEVICE_ID,
+-					    S6SY761_DEVID_SIZE,
+-					    buffer);
+-	if (ret < 0)
++	/*
++	 * The controller can still be booting when the fixed delay in
++	 * s6sy761_power_on() has passed (seen on the Galaxy S8: the probe
++	 * failed silently on some boots, a later manual bind worked).
++	 * Poll for the device ID for up to ~1 s.
++	 */
++	for (tries = 0; tries < 20; tries++) {
++		ret = i2c_smbus_read_i2c_block_data(sdata->client,
++						    S6SY761_DEVICE_ID,
++						    S6SY761_DEVID_SIZE,
++						    buffer);
++		if (ret >= 0)
++			break;
++		msleep(50);
++	}
++	if (ret < 0) {
++		dev_err(&sdata->client->dev, "reading device id failed: %d\n", ret);
+ 		return ret;
++	}
+ 
+ 	sdata->devid = get_unaligned_be16(buffer + 1);
+ 
+@@ -367,12 +382,20 @@ static int s6sy761_hw_init(struct s6sy761_data *sdata,
+ 	/* if no tx channels defined, at least keep one */
+ 	sdata->tx_channel = max_t(u8, buffer[8], 1);
+ 
+-	ret = i2c_smbus_read_byte_data(sdata->client,
+-				       S6SY761_FIRMWARE_INTEGRITY);
+-	if (ret < 0)
++	for (tries = 0; tries < 20; tries++) {
++		ret = i2c_smbus_read_byte_data(sdata->client,
++					       S6SY761_FIRMWARE_INTEGRITY);
++		if (ret == S6SY761_FW_OK)
++			break;
++		msleep(50);
++	}
++	if (ret < 0) {
++		dev_err(&sdata->client->dev, "reading firmware integrity failed: %d\n", ret);
+ 		return ret;
+-	else if (ret != S6SY761_FW_OK)
++	} else if (ret != S6SY761_FW_OK) {
++		dev_err(&sdata->client->dev, "firmware integrity not ok: 0x%02x\n", ret);
+ 		return -ENODEV;
++	}
+ 
+ 	return 0;
+ }

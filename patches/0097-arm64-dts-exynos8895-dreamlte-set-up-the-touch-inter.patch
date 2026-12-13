@@ -1,0 +1,60 @@
+From 905f90f8478cdb1302a79b7e09724ef948e21e81 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 13 Dec 2026 20:23:21 +0000
+Subject: [PATCH 97/97] arm64: dts: exynos8895-dreamlte: set up the touch
+ interrupt pin on the bus
+
+Both possible S8 touch controllers (S6SY761 at 0x48, STM FTS at 0x49)
+listed the same ts_int pin state. The absent controller's probe held the
+pin while the present one probed, so pinctrl refused it (-EINVAL, "pin
+gpa1-0 already requested by 3-0049") and touch never came up. Set the pin
+up once with the bus instead; whichever controller is fitted then probes.
+
+Tested on a Galaxy S8 (SM-G950F) with an S6SY761.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index c47e4b4df..5b96075b1 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -28,9 +28,15 @@ &decon {
+ 
+ /*
+  * S8s come with either touch controller (the vendor kernel tells them
+- * apart by gpe6-5): the one that is missing fails to probe.
++ * apart by gpe6-5): the one that is missing fails to probe. Both share the
++ * interrupt pin, so the bus sets it up: a pinctrl state on each node made
++ * the absent controller's probe hold the pin while the present one probed,
++ * and that one failed for good (-EINVAL).
+  */
+ &hsi2c_23 {
++	pinctrl-0 = <&hsi2c23_bus &ts_int>;
++	pinctrl-names = "default";
++
+ 	touchscreen@48 {
+ 		compatible = "samsung,s6sy761";
+ 		reg = <0x48>;
+@@ -38,9 +44,6 @@ touchscreen@48 {
+ 		interrupt-parent = <&gpa1>;
+ 		interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
+ 
+-		pinctrl-0 = <&ts_int>;
+-		pinctrl-names = "default";
+-
+ 		avdd-supply = <&tsp_avdd>;
+ 		vdd-supply = <&tsp_io>;
+ 	};
+@@ -52,9 +55,6 @@ touchscreen@49 {
+ 		interrupt-parent = <&gpa1>;
+ 		interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
+ 
+-		pinctrl-0 = <&ts_int>;
+-		pinctrl-names = "default";
+-
+ 		touchscreen-size-x = <1440>;
+ 		touchscreen-size-y = <2960>;
+ 

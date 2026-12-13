@@ -1,0 +1,77 @@
+From c47d3a18440b72c92822cf9c81c0f21fa4c87ee0 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 13 Dec 2026 20:20:43 +0000
+Subject: [PATCH 96/97] Input: s6sy761 - power cycle if there is no
+ boot-complete event
+
+s6sy761_power_on() expects a fresh BOOT_COMPLETE info event after
+enabling the supplies. On the Galaxy S8 the bootloader leaves them on
+(regulator-boot-on), so on a cold kernel boot the controller booted long
+ago, the event is not there and probe fails with a silent -ENODEV; the
+devm cleanup then disables the supplies, which is why a later manual
+bind always works. Power-cycle the controller once in that case.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/input/touchscreen/s6sy761.c | 33 +++++++++++++++++++++++------
+ 1 file changed, 27 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+index 7cf99a567..3084fe9ed 100644
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -294,11 +294,14 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ 	u8 event;
+ 	int ret;
+ 
++	bool cycled = false;
++
+ 	ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
+ 				    sdata->regulators);
+ 	if (ret)
+ 		return ret;
+ 
++again:
+ 	msleep(140);
+ 
+ 	/* double check whether the touch is functional */
+@@ -306,15 +309,33 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ 					    S6SY761_READ_ONE_EVENT,
+ 					    S6SY761_EVENT_SIZE,
+ 					    buffer);
+-	if (ret < 0)
+-		return ret;
++	event = ret < 0 ? 0 : (buffer[0] >> 2) & 0xf;
+ 
+-	event = (buffer[0] >> 2) & 0xf;
+-
+-	if ((event != S6SY761_EVENT_INFO &&
++	if (ret < 0 ||
++	    (event != S6SY761_EVENT_INFO &&
+ 	     event != S6SY761_EVENT_VENDOR_INFO) ||
+ 	    buffer[1] != S6SY761_INFO_BOOT_COMPLETE) {
+-		return -ENODEV;
++		/*
++		 * No fresh "boot complete" event: the supplies were already on
++		 * (the bootloader leaves them enabled, regulator-boot-on), so
++		 * the controller booted long ago. Power-cycle it once.
++		 */
++		if (!cycled) {
++			dev_info(&sdata->client->dev,
++				 "no boot-complete event (ret %d, event 0x%x, info 0x%x), power cycling\n",
++				 ret, event, ret < 0 ? 0 : buffer[1]);
++			regulator_bulk_disable(ARRAY_SIZE(sdata->regulators),
++					       sdata->regulators);
++			msleep(100);
++			ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
++						    sdata->regulators);
++			if (ret)
++				return ret;
++			cycled = true;
++			goto again;
++		}
++		dev_err(&sdata->client->dev, "controller did not report boot complete\n");
++		return ret < 0 ? ret : -ENODEV;
+ 	}
+ 
+ 	ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS);
