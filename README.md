@@ -40,6 +40,7 @@ It boots the ARMtix root filesystem from the internal UFS (the USERDATA partitio
 | Vibration, notification LED | works: the MAX77865 haptic block on SoC PWM1 as a force-feedback input device (`max77865-haptic`, `fftest`), driven at the motor's 160 Hz (the PWM's timers count from OSCCLK, patches 0063/0064), the RGB LED as `red/green/blue:status` LED class devices (`max77865-pmic`, patch by [homecharlygit](https://github.com/homecharlygit) from the [ztOS S8+ port](https://github.com/homecharlygit/ztOS/tree/samsung-dream2lte)) |
 | Suspend | suspend-to-idle (s2idle, `echo mem > /sys/power/state`): devices and the screen are off, the CPUs idle until the power key or the RTC alarm wakes the phone. No deep sleep yet (the SoC stays powered) |
 | Modem (Shannon CP) | boots, registers on LTE, mobile data works on `rmnet0` (~13 Mbit/s down on my test); AT commands on `/dev/umts_router`. Needs Samsung's `cbd` from the phone's VENDOR partition in a small chroot and the test tools in [`tools/modem`](tools/modem), see [notes/modem.md](notes/modem.md). No SMS/calls/ModemManager yet |
+| Sensors | accelerometer, gyroscope, magnetometer, barometer, light, proximity work as IIO devices behind the BCM4773 sensor hub (new driver, `bcm4773-sensorhub`); screen rotation, light and proximity through iio-sensor-proxy. Needs Samsung's `lhd` from the VENDOR partition in a small chroot and the hub patch from Samsung's kernel, see [`tools/sensorhub`](tools/sensorhub) and [notes/sensors.md](notes/sensors.md). Flip cover hall sensor as a lid switch |
 | Cameras | front camera (S5K3H1, 8 MP) works: raw capture at 3264x2448 / 1632x1224, 30 fps, through the CSIS MIPI receiver's own DMA (no Samsung ISP); libcamera's software ISP makes it a normal camera (needs the libcamera patches in [`tools/libcamera`](tools/libcamera)), see [notes/camera.md](notes/camera.md). Contrast autofocus (libcamera patch). Rear camera (S5K2L2, 12 MP, behind the 73C3 companion chip) works at 2016x1512, 30 fps, through CSIS0, with autofocus and OIS, and at 4032x3024 |
 
 ## What's in the patches
@@ -66,6 +67,10 @@ It boots the ARMtix root filesystem from the internal UFS (the USERDATA partitio
   secure monitor, the AP↔CP mailbox, firmware loading with Samsung's `cbd`
   (same `umts_boot0` ioctls as the vendor driver), the SBD shared memory
   rings, `umts_*` IPC/AT character devices and `rmnet` raw-IP interfaces
+- BCM4773 sensor hub (new driver, `bcm4773-sensorhub`): the SPI link with its
+  handshake GPIOs, the character devices Samsung's `lhd` uses to load the hub
+  patch, and Samsung's sensor protocol with six IIO sensors; S2MPS17 LDO38 for
+  its supply
 - PMIC access: the APM firmware drives the SPEEDY bus to the PMIC itself
   (voltage changes), so PMIC registers are read and written through it
   (`i2c-exynos-acpm-pmic`), as on the vendor kernel. Accessing SPEEDY

@@ -1,0 +1,31 @@
+#!/usr/bin/openrc-run
+# Sensor hub of the Galaxy S8/S8+/Note 8 (BCM4773): Samsung's lhd in the
+# bionic chroot made by /opt/shub/setup.sh loads the hub firmware and
+# relays the sensor driver's packets.
+description="BCM4773 sensor hub daemon (lhd)"
+command=/opt/shub/shub-up.sh
+command_background=yes
+pidfile=/run/shub.pid
+output_log=/var/log/shub.log
+error_log=/var/log/shub.log
+
+depend() {
+	need localmount
+	after modules udev
+	before iio-sensor-proxy
+}
+
+start_pre() {
+	[ -x /opt/shub/root/vendor/bin/lhd ] || /opt/shub/setup.sh
+	modprobe -q bcm4773_sensorhub
+	for i in 1 2 3 4 5; do
+		ls -d /sys/bus/spi/drivers/bcm4773/spi* >/dev/null 2>&1 && return 0
+		sleep 1
+	done
+	eerror "bcm4773 sensor hub driver not bound"
+	return 1
+}
+
+stop_post() {
+	pkill -f '^/system/bin/linker64 /vendor/bin/lhd' || true
+}

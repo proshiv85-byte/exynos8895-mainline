@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Sensor test
+Comment=Live readings of all phone sensors
+Exec=env QML_XHR_ALLOW_FILE_READ=1 qml6 /opt/shub/sensors.qml
+Icon=preferences-system-sensors
+Categories=System;Utility;
+Terminal=false

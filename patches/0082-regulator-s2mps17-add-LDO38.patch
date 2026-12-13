@@ -1,0 +1,42 @@
+From 3469be6349ae445fa6e3e9b406617fcf0c2cc854 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Sun, 13 Dec 2026 14:45:15 +0200
+Subject: [PATCH 82/85] regulator: s2mps17: add LDO38
+
+LDO38 supplies vdd_mcu_1p8, the 1.8 V rail of the BCM4773 sensor hub
+on the Galaxy S8/S8+/Note 8. Range and step as in the vendor driver:
+0.7 V upwards in 25 mV steps, control register 0x63.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/regulator/s2mps17-regulator.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/regulator/s2mps17-regulator.c b/drivers/regulator/s2mps17-regulator.c
+index df2d4847d..696440b54 100644
+--- a/drivers/regulator/s2mps17-regulator.c
++++ b/drivers/regulator/s2mps17-regulator.c
+@@ -20,6 +20,7 @@
+ #define S2MPS17_REG_L33CTRL		0x5e
+ #define S2MPS17_REG_L34CTRL		0x5f
+ #define S2MPS17_REG_L35CTRL		0x60
++#define S2MPS17_REG_L38CTRL		0x63
+ 
+ #define S2MPS17_LDO_VSEL_MASK		0x3f
+ #define S2MPS17_LDO_N_VOLTAGES		(S2MPS17_LDO_VSEL_MASK + 1)
+@@ -34,6 +35,7 @@ enum s2mps17_regulators {
+ 	S2MPS17_LDO33,
+ 	S2MPS17_LDO34,
+ 	S2MPS17_LDO35,
++	S2MPS17_LDO38,
+ 	S2MPS17_REGULATOR_MAX,
+ };
+ 
+@@ -73,6 +75,7 @@ static const struct regulator_desc s2mps17_regulators[] = {
+ 	S2MPS17_LDO(33, 700000, 12500),
+ 	S2MPS17_LDO(34, 700000, 25000),
+ 	S2MPS17_LDO(35, 1800000, 25000),
++	S2MPS17_LDO(38, 700000, 25000),
+ };
+ 
+ static const struct regmap_config s2mps17_regmap_config = {

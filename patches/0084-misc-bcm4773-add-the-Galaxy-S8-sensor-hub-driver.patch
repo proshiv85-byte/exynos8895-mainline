@@ -1,0 +1,2280 @@
+From ad2a1070055e81676068d0b15306271ce35a4b41 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Sun, 13 Dec 2026 14:45:15 +0200
+Subject: [PATCH 84/85] misc: bcm4773: add the Galaxy S8 sensor hub driver
+
+The accelerometer, gyroscope, magnetometer, barometer, light and
+proximity sensors of the Galaxy S8, S8+ and Note 8 sit behind the
+BCM4773 GNSS/sensor hub chip on SPI. Its ROM firmware does not run
+the sensors: a patch has to be downloaded first, which only Samsung's
+location daemon (lhd) knows how to do.
+
+bcm4773-core.c drives the SPI link (the SSI framing and the MCU_REQ /
+MCU_RESP / HOST_REQ handshake) and gives lhd the character devices of
+Samsung's 4.4 driver, so the unmodified daemon can run in a chroot:
+
+  /dev/ttyBCM       the Broadcom transport stream to and from the chip
+  /dev/bbd_sensor   sensor protocol packets lhd wraps for the hub
+  /dev/bbd_control  ESW:READY etc. from lhd, reset requests to it
+  /dev/bbd_patch    the patch, from request_firmware(firmware-name)
+
+plus mcu_power and gps_pwr_en sysfs files for lhd's power control. It
+parses the transport stream and takes the sensor RPC packets out of it.
+
+bcm4773-ssp.c speaks Samsung's sensor protocol (SSP) to the hub once
+lhd reports it ready: it checks WHOAMI, sends the board's sensor
+mounting, cover glass and magnetometer matrix, and registers six IIO
+devices (ssp-accel, ssp-gyro, ssp-magn, ssp-pressure, ssp-light,
+ssp-proximity). A sensor is switched on by the first read and off
+again after 5 s without reads. The scales follow the vendor sensor
+HAL; the barometer's first report after enabling is a fixed value and
+is dropped. Proximity exposes the hub's near threshold as nearlevel
+for iio-sensor-proxy.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/misc/Kconfig                |   11 +
+ drivers/misc/Makefile               |    1 +
+ drivers/misc/bcm4773/Makefile       |    3 +
+ drivers/misc/bcm4773/bcm4773-core.c | 1041 +++++++++++++++++++++++++++
+ drivers/misc/bcm4773/bcm4773-ssp.c  | 1038 ++++++++++++++++++++++++++
+ drivers/misc/bcm4773/bcm4773.h      |   95 +++
+ 6 files changed, 2189 insertions(+)
+ create mode 100644 drivers/misc/bcm4773/Makefile
+ create mode 100644 drivers/misc/bcm4773/bcm4773-core.c
+ create mode 100644 drivers/misc/bcm4773/bcm4773-ssp.c
+ create mode 100644 drivers/misc/bcm4773/bcm4773.h
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index fd900af68..4494608b7 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -568,6 +568,17 @@ config MCHP_LAN966X_PCI
+ 	    - lan966x-miim (MDIO_MSCC_MIIM)
+ 	    - lan966x-switch (LAN966X_SWITCH)
+ 
++config BCM4773_SENSORHUB
++	tristate "Broadcom BCM4773 sensor hub (Samsung Galaxy S8/Note 8)"
++	depends on SPI && IIO
++	select CRC8
++	help
++	  The BCM4773 GNSS and sensor hub chip of the Samsung Galaxy S8,
++	  S8+ and Note 8: the SPI link, the character devices Samsung's
++	  location daemon (lhd) uses to load the hub firmware and to talk
++	  to the hub, and the hub's accelerometer, gyroscope, magnetometer,
++	  barometer, light and proximity sensors as IIO devices.
++
+ config SAMSUNG_SHANNON_MODEM
+ 	tristate "Samsung Shannon modem on Exynos (shared memory)"
+ 	depends on ARCH_EXYNOS || COMPILE_TEST
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index 54db3b397..62b3ae2fc 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -71,4 +71,5 @@ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_INTEL_SSEI)	+= issei/
++obj-$(CONFIG_BCM4773_SENSORHUB)	+= bcm4773/
+ obj-$(CONFIG_SAMSUNG_SHANNON_MODEM)	+= samsung-shannon.o
+diff --git a/drivers/misc/bcm4773/Makefile b/drivers/misc/bcm4773/Makefile
+new file mode 100644
+index 000000000..281d2abcf
+--- /dev/null
++++ b/drivers/misc/bcm4773/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_BCM4773_SENSORHUB)	+= bcm4773-sensorhub.o
++bcm4773-sensorhub-y := bcm4773-core.o bcm4773-ssp.o
+diff --git a/drivers/misc/bcm4773/bcm4773-core.c b/drivers/misc/bcm4773/bcm4773-core.c
+new file mode 100644
+index 000000000..b7e18a7d2
+--- /dev/null
++++ b/drivers/misc/bcm4773/bcm4773-core.c
+@@ -0,0 +1,1041 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Broadcom BCM4773 GNSS + sensor hub of the Samsung Galaxy S8/S8+/Note 8:
++ * the SPI link and the character devices of Samsung's "BBD" interface
++ *
++ * The BCM4773 carries the GNSS receiver and a Cortex-M MCU that runs
++ * Samsung's sensor hub firmware (accelerometer, gyroscope, magnetometer,
++ * barometer, light and proximity sensors hang off it). Its ROM needs a
++ * patch, which the vendor's location daemon (lhd) downloads after every
++ * power-up, and lhd also wraps what the AP sends to the sensor hub in its
++ * RPC protocol. So, as on the vendor kernel, this driver exposes:
++ *
++ *   /dev/ttyBCM       the byte stream to and from the chip (SSI over SPI)
++ *   /dev/bbd_sensor   SSP packets from the sensor driver, for lhd to send
++ *   /dev/bbd_control  status strings both ways ("ESW:READY", ...)
++ *   /dev/bbd_patch    the patch file (firmware-name in the DT)
++ *
++ * and picks the sensor hub's answers out of the received stream itself
++ * (Broadcom's transport layer framing, RPC "IRpcSensorResponse"), handing
++ * them to the SSP sensor driver (bcm4773-ssp.c) and everything else to lhd.
++ *
++ * Based on Samsung's 4.4 drivers/sensorhub/brcm/bbdpl (bcm_gps_spi.c,
++ * bbd.c, bbd_rpc_lh.c), Copyright 2014-2015 Broadcom Corporation.
++ */
++
++#include <linux/crc8.h>
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/fs.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/poll.h>
++#include <linux/regulator/consumer.h>
++#include <linux/slab.h>
++#include <linux/spi/spi.h>
++#include <linux/uaccess.h>
++#include <linux/unaligned.h>
++
++#include "bcm4773.h"
++
++#define SSI_WRITE_HD		0x00
++#define SSI_READ_HD		0x20
++#define SSI_MAX_RX		254	/* payload of one SSI read */
++#define SSI_MAX_TX		1024	/* payload of one SSI write, our choice */
++
++#define FIFO_SIZE		(8 * PAGE_SIZE)
++#define BBD_FIFO_SIZE		(2 * PAGE_SIZE)
++
++#define ESW_CTRL_READY		"ESW:READY"
++#define ESW_CTRL_NOTREADY	"ESW:NOTREADY"
++#define ESW_CTRL_CRASHED	"ESW:CRASHED"
++#define BBD_CTRL_RESET_REQ	"BBD:RESET_REQ"
++
++/* ----------------------------------------------------------------------
++ * the SPI link (SSI)
++ */
++
++/* wake the chip: raise MCU_REQ and wait for MCU_RESP */
++static bool bcm4773_hello(struct bcm4773 *bcm)
++{
++	int count = 0, retries = 0;
++
++	gpiod_set_value(bcm->mcu_req, 1);
++	while (!gpiod_get_value(bcm->mcu_resp)) {
++		if (count++ > 100) {
++			gpiod_set_value(bcm->mcu_req, 0);
++			return false;
++		}
++		usleep_range(1000, 1100);
++		if (gpiod_get_value(bcm->mcu_resp))
++			break;
++		if (count % 20 == 0 && retries++ < 3) {
++			gpiod_set_value(bcm->mcu_req, 0);
++			usleep_range(1000, 1100);
++			gpiod_set_value(bcm->mcu_req, 1);
++			usleep_range(1000, 1100);
++		}
++	}
++	return true;
++}
++
++static void bcm4773_bye(struct bcm4773 *bcm)
++{
++	gpiod_set_value(bcm->mcu_req, 0);
++}
++
++static int bcm4773_spi(struct bcm4773 *bcm, size_t len)
++{
++	struct spi_transfer xfer = {
++		.tx_buf = bcm->tx,
++		.rx_buf = bcm->rx,
++		.len = len,
++	};
++
++	return spi_sync_transfer(bcm->spi, &xfer, 1);
++}
++
++/* read one SSI frame; the payload ends up at bcm->rx + 2 */
++static int bcm4773_ssi_rx(struct bcm4773 *bcm, size_t *len)
++{
++	int ret;
++
++	memset(bcm->tx, 0, SSI_MAX_RX + 2);
++	bcm->tx[0] = SSI_READ_HD;
++	ret = bcm4773_spi(bcm, 2);
++	if (ret)
++		return ret;
++	if (bcm->rx[0]) {
++		dev_err_ratelimited(bcm->dev, "SSI read status %#x\n",
++				    bcm->rx[0]);
++		return -EIO;
++	}
++
++	*len = bcm->rx[1] ? min_t(size_t, bcm->rx[1], SSI_MAX_RX) : SSI_MAX_RX;
++	ret = bcm4773_spi(bcm, *len + 2);
++	if (ret)
++		return ret;
++	if (bcm->rx[0]) {
++		dev_err_ratelimited(bcm->dev, "SSI read status %#x\n",
++				    bcm->rx[0]);
++		return -EIO;
++	}
++	if (bcm->rx[1] < *len)
++		*len = bcm->rx[1];
++	return 0;
++}
++
++static int bcm4773_ssi_tx(struct bcm4773 *bcm, size_t len)
++{
++	bcm->tx[0] = SSI_WRITE_HD;
++	return bcm4773_spi(bcm, len + 1);
++}
++
++static void bcm4773_cdev_push(struct bcm4773_cdev *cd, const void *buf,
++			      size_t len)
++{
++	mutex_lock(&cd->lock);
++	if (kfifo_avail(&cd->fifo) < len)
++		dev_warn_ratelimited(cd->bcm->dev, "%s: full, %zu bytes lost\n",
++				     cd->misc.name, len);
++	else
++		kfifo_in(&cd->fifo, buf, len);
++	mutex_unlock(&cd->lock);
++	wake_up_interruptible(&cd->wait);
++}
++
++static void bcm4773_parse(struct bcm4773 *bcm, const u8 *data, size_t len);
++
++static void bcm4773_enable_irq(struct bcm4773 *bcm)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&bcm->irq_lock, flags);
++	if (!bcm->irq_enabled && !bcm->stopping && bcm->tty.busy) {
++		bcm->irq_enabled = true;
++		enable_irq(bcm->irq);
++	}
++	spin_unlock_irqrestore(&bcm->irq_lock, flags);
++}
++
++static void bcm4773_disable_irq(struct bcm4773 *bcm)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&bcm->irq_lock, flags);
++	if (bcm->irq_enabled) {
++		bcm->irq_enabled = false;
++		disable_irq_nosync(bcm->irq);
++	}
++	spin_unlock_irqrestore(&bcm->irq_lock, flags);
++}
++
++static void bcm4773_xfer_work(struct work_struct *work)
++{
++	struct bcm4773 *bcm = container_of(work, struct bcm4773, xfer_work);
++	size_t len;
++
++	if (!bcm4773_hello(bcm)) {
++		dev_err_ratelimited(bcm->dev,
++				    "no MCU_RESP (host_req %d mcu_resp %d)\n",
++				    gpiod_get_value(bcm->host_req),
++				    gpiod_get_value(bcm->mcu_resp));
++		bcm4773_request_reset(bcm);
++		goto out;
++	}
++
++	do {
++		if (gpiod_get_value(bcm->host_req)) {
++			if (bcm4773_ssi_rx(bcm, &len))
++				break;
++			bcm4773_parse(bcm, bcm->rx + 2, len);
++		}
++
++		mutex_lock(&bcm->wlock);
++		len = kfifo_out(&bcm->txfifo, bcm->tx + 1, SSI_MAX_TX);
++		mutex_unlock(&bcm->wlock);
++		if (len) {
++			if (bcm4773_ssi_tx(bcm, len))
++				break;
++			wake_up_interruptible(&bcm->tty.wait);
++		}
++	} while (gpiod_get_value(bcm->host_req) ||
++		 !kfifo_is_empty(&bcm->txfifo));
++
++	bcm4773_bye(bcm);
++out:
++	bcm4773_enable_irq(bcm);
++}
++
++static irqreturn_t bcm4773_irq(int irq, void *data)
++{
++	struct bcm4773 *bcm = data;
++
++	if (!gpiod_get_value(bcm->host_req))
++		return IRQ_HANDLED;
++
++	bcm4773_disable_irq(bcm);
++	if (!bcm->stopping)
++		queue_work(bcm->wq, &bcm->xfer_work);
++
++	return IRQ_HANDLED;
++}
++
++/* ----------------------------------------------------------------------
++ * Broadcom's transport layer: pick the sensor hub's packets out of the
++ * stream from the chip (from bbd_rpc_lh.c, TransportLayer::ParseIncomingData)
++ */
++
++#define TL_XON			0x11
++#define TL_XOFF			0x13
++#define TL_ESC			0xb0
++#define TL_SOP			0x00
++#define TL_EOP			0x01
++#define TL_ESC_ESC		0x03
++#define TL_ESC_XON		0x04
++#define TL_ESC_XOFF		0x05
++
++#define TL_FLAG_PACKET_ACK	BIT(0)
++#define TL_FLAG_RELIABLE	BIT(1)
++#define TL_FLAG_RELIABLE_ACK	BIT(2)
++#define TL_FLAG_RELIABLE_NACK	BIT(3)
++#define TL_FLAG_MSG_LOST	BIT(4)
++#define TL_FLAG_MSG_GARBAGE	BIT(5)
++#define TL_FLAG_SIZE_EXTENDED	BIT(6)
++#define TL_FLAG_EXTENDED	BIT(7)
++#define TL_FLAG_INTERNAL	BIT(8)
++#define TL_FLAG_IGNORE_SEQID	BIT(9)
++
++#define RPC_SENSOR_RESPONSE	33	/* IRpcSensorResponse::Data */
++
++enum { WAIT_ESC_SOP, WAIT_SOP, WAIT_MESSAGE_COMPLETE, WAIT_EOP };
++
++/* CRC-8, MSB first, polynomial 0x4d */
++#define TL_CRC_POLY		0x4d
++DECLARE_CRC8_TABLE(tl_crc_table);
++
++/* RPC id and length: one byte, or two with the top bit of the first set */
++static const u8 *tl_rpc_header(const u8 *p, const u8 *end, u16 *id, u16 *len)
++{
++	if (p >= end)
++		return NULL;
++	*id = *p++;
++	if (*id & 0x80) {
++		if (p >= end)
++			return NULL;
++		*id = ((*id & 0x7f) << 8) | *p++;
++	}
++	if (p >= end)
++		return NULL;
++	*len = *p++;
++	if (*len & 0x80) {
++		if (p >= end)
++			return NULL;
++		*len = ((*len & 0x7f) << 8) | *p++;
++	}
++	return p;
++}
++
++/* hand the sensor RPCs of a packet to SSP; true if there were any */
++static bool tl_rpcs(struct bcm4773 *bcm, const u8 *data, size_t len)
++{
++	const u8 *p = data, *end = data + len;
++	bool sensor = false;
++	u16 id, rlen;
++
++	/* check the whole packet first */
++	while (p < end) {
++		p = tl_rpc_header(p, end, &id, &rlen);
++		if (!p || rlen > end - p)
++			return false;
++		p += rlen;
++	}
++
++	for (p = data; p < end; p += rlen) {
++		p = tl_rpc_header(p, end, &id, &rlen);
++		if (id == RPC_SENSOR_RESPONSE && rlen >= 2) {
++			u16 size = get_unaligned_le16(p);
++
++			if (size <= rlen - 2 && bcm->ssp)
++				bcm4773_ssp_on_packet(bcm->ssp, p + 2, size);
++			sensor = true;
++		}
++	}
++	return sensor;
++}
++
++static bool tl_packet(struct bcm4773 *bcm)
++{
++	struct bcm4773_tl *tl = &bcm->tl;
++	const u8 *p = tl->msg;
++	u16 len, size, flags;
++	bool reliable = false, internal = false, process;
++	u8 crc = 0, seq, rseq = 0;
++	unsigned int i;
++
++	/* seq id, size, flags, CRC at least */
++	if (tl->rx_len < 4)
++		return false;
++	/* the CRC skips the seq id and itself and has its nibbles swapped */
++	crc = crc8(tl_crc_table, tl->msg + 1, tl->rx_len - 2, 0);
++	crc = (crc << 4) | (crc >> 4);
++	if (crc != tl->msg[tl->rx_len - 1])
++		return false;
++
++	len = tl->rx_len - 1;
++	seq = *p++;
++	size = *p++;
++	flags = *p++;
++	len -= 3;
++
++	for (i = 0; i < 16 && flags && len; i++) {
++		u16 bit = flags & BIT(i);
++		u8 detail;
++
++		if (!bit)
++			continue;
++		flags &= ~bit;
++		detail = *p++;
++		len--;
++
++		switch (bit) {
++		case TL_FLAG_RELIABLE:
++			reliable = true;
++			rseq = detail;
++			break;
++		case TL_FLAG_SIZE_EXTENDED:
++			size |= detail << 8;
++			break;
++		case TL_FLAG_EXTENDED:
++			flags |= detail << 8;
++			break;
++		case TL_FLAG_INTERNAL:
++			internal = true;
++			break;
++		case TL_FLAG_PACKET_ACK:
++		case TL_FLAG_RELIABLE_ACK:
++		case TL_FLAG_RELIABLE_NACK:
++		case TL_FLAG_MSG_LOST:
++		case TL_FLAG_MSG_GARBAGE:
++		case TL_FLAG_IGNORE_SEQID:
++			break;
++		default:
++			flags |= bit;
++			i = 16;
++			break;
++		}
++	}
++	if (flags || size != len)
++		return false;
++
++	tl->last_rx_seq = seq;
++	process = reliable || len;
++	if (reliable) {
++		/* lhd acks it; we only must not process it twice */
++		if (rseq == tl->reliable_seq && crc == tl->reliable_crc &&
++		    len == tl->reliable_len) {
++			process = false;
++		} else if (rseq == (u8)(tl->reliable_seq + 1)) {
++			tl->reliable_seq = rseq;
++			tl->reliable_crc = crc;
++			tl->reliable_len = len;
++		} else {
++			process = false;
++		}
++	}
++
++	/*
++	 * lhd gets every packet but the ones with sensor data in them (it
++	 * runs the TL acks and the reliable channel itself)
++	 */
++	if (!process || internal || !tl_rpcs(bcm, p, len))
++		bcm4773_cdev_push(&bcm->tty, tl->esc, tl->esc_len);
++
++	return true;
++}
++
++static void bcm4773_parse(struct bcm4773 *bcm, const u8 *data, size_t len)
++{
++	struct bcm4773_tl *tl = &bcm->tl;
++
++	while (len--) {
++		u8 c = *data++;
++
++		if (tl->esc_len < sizeof(tl->esc))
++			tl->esc[tl->esc_len++] = c;
++
++		if (c == TL_XON || c == TL_XOFF)
++			continue;
++
++		switch (tl->state) {
++		case WAIT_ESC_SOP:
++			if (c == TL_ESC)
++				tl->state = WAIT_SOP;
++			break;
++		case WAIT_SOP:
++			if (c == TL_SOP) {
++				tl->state = WAIT_MESSAGE_COMPLETE;
++				tl->rx_len = 0;
++			} else if (c != TL_ESC) {
++				tl->state = WAIT_ESC_SOP;
++			}
++			break;
++		case WAIT_MESSAGE_COMPLETE:
++			if (c == TL_ESC)
++				tl->state = WAIT_EOP;
++			else if (tl->rx_len < sizeof(tl->msg))
++				tl->msg[tl->rx_len++] = c;
++			else
++				tl->state = WAIT_ESC_SOP;
++			break;
++		case WAIT_EOP:
++			switch (c) {
++			case TL_EOP:
++				tl_packet(bcm);
++				/*
++				 * the vendor code drops what it could not
++				 * parse; anything between packets goes to
++				 * lhd with the next packet
++				 */
++				tl->esc_len = 0;
++				tl->state = WAIT_ESC_SOP;
++				break;
++			case TL_ESC_ESC:
++			case TL_ESC_XON:
++			case TL_ESC_XOFF:
++				if (tl->rx_len < sizeof(tl->msg)) {
++					tl->msg[tl->rx_len++] =
++						c == TL_ESC_ESC ? TL_ESC :
++						c == TL_ESC_XON ? TL_XON :
++						TL_XOFF;
++					tl->state = WAIT_MESSAGE_COMPLETE;
++				} else {
++					tl->state = WAIT_ESC_SOP;
++				}
++				break;
++			case TL_SOP:
++				/* a new packet without the end of the last */
++				tl->state = WAIT_MESSAGE_COMPLETE;
++				tl->rx_len = 0;
++				tl->esc[0] = TL_ESC;
++				tl->esc[1] = TL_SOP;
++				tl->esc_len = 2;
++				break;
++			case TL_ESC:
++				tl->state = WAIT_SOP;
++				break;
++			default:
++				tl->state = WAIT_ESC_SOP;
++				break;
++			}
++			break;
++		}
++	}
++}
++
++/* ----------------------------------------------------------------------
++ * character devices
++ */
++
++static ssize_t bcm4773_cdev_read(struct file *file, char __user *buf,
++				 size_t size, loff_t *ppos)
++{
++	struct bcm4773_cdev *cd = container_of(file->private_data,
++					       struct bcm4773_cdev, misc);
++	unsigned int copied;
++	int ret;
++
++	/* like the vendor driver: never block, lhd polls */
++	mutex_lock(&cd->lock);
++	ret = kfifo_to_user(&cd->fifo, buf, size, &copied);
++	mutex_unlock(&cd->lock);
++
++	return ret ? ret : copied;
++}
++
++static __poll_t bcm4773_cdev_poll(struct file *file, poll_table *wait)
++{
++	struct bcm4773_cdev *cd = container_of(file->private_data,
++					       struct bcm4773_cdev, misc);
++	__poll_t mask = 0;
++
++	poll_wait(file, &cd->wait, wait);
++	if (!kfifo_is_empty(&cd->fifo))
++		mask |= EPOLLIN | EPOLLRDNORM;
++	if (cd == &cd->bcm->tty && kfifo_avail(&cd->bcm->txfifo))
++		mask |= EPOLLOUT | EPOLLWRNORM;
++
++	return mask;
++}
++
++static int bcm4773_cdev_open(struct inode *inode, struct file *file)
++{
++	struct bcm4773_cdev *cd = container_of(file->private_data,
++					       struct bcm4773_cdev, misc);
++	struct bcm4773 *bcm = cd->bcm;
++
++	mutex_lock(&cd->lock);
++	if (cd->busy && cd != &bcm->control) {
++		mutex_unlock(&cd->lock);
++		return -EBUSY;
++	}
++	cd->busy = true;
++	kfifo_reset(&cd->fifo);
++	mutex_unlock(&cd->lock);
++
++	if (cd == &bcm->tty) {
++		mutex_lock(&bcm->wlock);
++		kfifo_reset(&bcm->txfifo);
++		mutex_unlock(&bcm->wlock);
++		memset(&bcm->tl, 0, sizeof(bcm->tl));
++		bcm4773_enable_irq(bcm);
++		enable_irq_wake(bcm->irq);
++	}
++
++	return stream_open(inode, file);
++}
++
++static int bcm4773_cdev_release(struct inode *inode, struct file *file)
++{
++	struct bcm4773_cdev *cd = container_of(file->private_data,
++					       struct bcm4773_cdev, misc);
++	struct bcm4773 *bcm = cd->bcm;
++
++	if (cd == &bcm->tty) {
++		disable_irq_wake(bcm->irq);
++		bcm4773_disable_irq(bcm);
++	}
++	if (cd == &bcm->sensor && bcm->ssp)
++		bcm4773_ssp_on_mcu_ready(bcm->ssp, false);
++
++	mutex_lock(&cd->lock);
++	cd->busy = false;
++	mutex_unlock(&cd->lock);
++
++	return 0;
++}
++
++static ssize_t bcm4773_tty_write(struct file *file, const char __user *buf,
++				 size_t size, loff_t *ppos)
++{
++	struct bcm4773_cdev *cd = container_of(file->private_data,
++					       struct bcm4773_cdev, misc);
++	struct bcm4773 *bcm = cd->bcm;
++	unsigned int copied;
++	int ret;
++
++	mutex_lock(&bcm->wlock);
++	ret = kfifo_from_user(&bcm->txfifo, buf, size, &copied);
++	mutex_unlock(&bcm->wlock);
++	if (ret)
++		return ret;
++
++	if (!bcm->stopping)
++		queue_work(bcm->wq, &bcm->xfer_work);
++
++	return copied;
++}
++
++static void bcm4773_control(struct bcm4773 *bcm, const char *str)
++{
++	dev_dbg(bcm->dev, "lhd: %s\n", str);
++
++	if (strstr(str, ESW_CTRL_READY)) {
++		if (bcm->ssp)
++			bcm4773_ssp_on_mcu_ready(bcm->ssp, true);
++	} else if (strstr(str, ESW_CTRL_NOTREADY) ||
++		   strstr(str, ESW_CTRL_CRASHED)) {
++		mutex_lock(&bcm->sensor.lock);
++		kfifo_reset(&bcm->sensor.fifo);
++		mutex_unlock(&bcm->sensor.lock);
++		if (bcm->ssp)
++			bcm4773_ssp_on_mcu_ready(bcm->ssp, false);
++	}
++}
++
++static ssize_t bcm4773_control_write(struct file *file,
++				     const char __user *buf, size_t size,
++				     loff_t *ppos)
++{
++	struct bcm4773_cdev *cd = container_of(file->private_data,
++					       struct bcm4773_cdev, misc);
++	char *str;
++
++	if (size >= BBD_FIFO_SIZE)
++		return -EINVAL;
++	str = memdup_user_nul(buf, size);
++	if (IS_ERR(str))
++		return PTR_ERR(str);
++	bcm4773_control(cd->bcm, str);
++	kfree(str);
++
++	return size;
++}
++
++static const struct file_operations bcm4773_tty_fops = {
++	.owner		= THIS_MODULE,
++	.open		= bcm4773_cdev_open,
++	.release	= bcm4773_cdev_release,
++	.read		= bcm4773_cdev_read,
++	.write		= bcm4773_tty_write,
++	.poll		= bcm4773_cdev_poll,
++};
++
++static const struct file_operations bcm4773_sensor_fops = {
++	.owner		= THIS_MODULE,
++	.open		= bcm4773_cdev_open,
++	.release	= bcm4773_cdev_release,
++	.read		= bcm4773_cdev_read,
++	.poll		= bcm4773_cdev_poll,
++};
++
++static const struct file_operations bcm4773_control_fops = {
++	.owner		= THIS_MODULE,
++	.open		= bcm4773_cdev_open,
++	.release	= bcm4773_cdev_release,
++	.read		= bcm4773_cdev_read,
++	.write		= bcm4773_control_write,
++	.poll		= bcm4773_cdev_poll,
++};
++
++/* /dev/bbd_patch: the patch file, loaded when lhd opens it */
++static int bcm4773_patch_open(struct inode *inode, struct file *file)
++{
++	struct bcm4773 *bcm = container_of(file->private_data,
++					   struct bcm4773, patch);
++	const struct firmware *fw;
++	int ret;
++
++	ret = request_firmware(&fw, bcm->patch_name, bcm->dev);
++	if (ret)
++		return ret;
++	file->private_data = (void *)fw;
++
++	return 0;
++}
++
++static int bcm4773_patch_release(struct inode *inode, struct file *file)
++{
++	release_firmware(file->private_data);
++	return 0;
++}
++
++static ssize_t bcm4773_patch_read(struct file *file, char __user *buf,
++				  size_t size, loff_t *ppos)
++{
++	const struct firmware *fw = file->private_data;
++
++	return simple_read_from_buffer(buf, size, ppos, fw->data, fw->size);
++}
++
++static const struct file_operations bcm4773_patch_fops = {
++	.owner		= THIS_MODULE,
++	.open		= bcm4773_patch_open,
++	.release	= bcm4773_patch_release,
++	.read		= bcm4773_patch_read,
++	.llseek		= default_llseek,
++};
++
++/* ----------------------------------------------------------------------
++ * for the SSP driver
++ */
++
++/* queue an SSP packet for lhd, which sends it to the hub */
++int bcm4773_send_sensor_packet(struct bcm4773 *bcm, const void *buf,
++			       size_t len)
++{
++	struct bcm4773_cdev *cd = &bcm->sensor;
++	__le16 hdr = cpu_to_le16(len);
++	int ret = 0;
++
++	if (len > 1022)
++		return -EINVAL;
++
++	mutex_lock(&cd->lock);
++	if (!cd->busy) {
++		ret = -ENOTCONN;
++	} else if (kfifo_avail(&cd->fifo) < len + sizeof(hdr)) {
++		ret = -ENOSPC;
++	} else {
++		kfifo_in(&cd->fifo, (u8 *)&hdr, sizeof(hdr));
++		kfifo_in(&cd->fifo, buf, len);
++	}
++	mutex_unlock(&cd->lock);
++	wake_up_interruptible(&cd->wait);
++
++	return ret;
++}
++
++/* ask lhd to reset the hub (and download the patch again) */
++void bcm4773_request_reset(struct bcm4773 *bcm)
++{
++	dev_warn(bcm->dev, "requesting a sensor hub reset\n");
++	bcm->resets++;
++	bcm4773_cdev_push(&bcm->control, BBD_CTRL_RESET_REQ,
++			  sizeof(BBD_CTRL_RESET_REQ));
++}
++
++/* ----------------------------------------------------------------------
++ * sysfs, for lhd: MCU power (vendor /sys/class/sec/sensorhub/mcu_power)
++ * and the GNSS standby pin (vendor /sys/class/sec/gps/GPS_PWR_EN/value)
++ */
++
++static int bcm4773_set_power(struct bcm4773 *bcm, bool on)
++{
++	int ret = 0;
++
++	if (on == bcm->vdd_on)
++		return 0;
++	if (on)
++		ret = regulator_enable(bcm->vdd);
++	else
++		ret = regulator_disable(bcm->vdd);
++	if (ret)
++		return ret;
++	bcm->vdd_on = on;
++	msleep(20);
++
++	return 0;
++}
++
++static ssize_t mcu_power_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct bcm4773 *bcm = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", bcm->vdd_on);
++}
++
++static ssize_t mcu_power_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct bcm4773 *bcm = dev_get_drvdata(dev);
++	bool on;
++	int ret;
++
++	ret = kstrtobool(buf, &on);
++	if (ret)
++		return ret;
++	ret = bcm4773_set_power(bcm, on);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(mcu_power);
++
++static ssize_t gps_pwr_en_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct bcm4773 *bcm = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", gpiod_get_value_cansleep(bcm->gps_en));
++}
++
++static ssize_t gps_pwr_en_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct bcm4773 *bcm = dev_get_drvdata(dev);
++	bool on;
++	int ret;
++
++	ret = kstrtobool(buf, &on);
++	if (ret)
++		return ret;
++	gpiod_set_value_cansleep(bcm->gps_en, on);
++
++	return count;
++}
++static DEVICE_ATTR_RW(gps_pwr_en);
++
++static ssize_t ssp_reset_count_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct bcm4773 *bcm = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", bcm->resets);
++}
++static DEVICE_ATTR_RO(ssp_reset_count);
++
++static struct attribute *bcm4773_attrs[] = {
++	&dev_attr_mcu_power.attr,
++	&dev_attr_gps_pwr_en.attr,
++	&dev_attr_ssp_reset_count.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(bcm4773);
++
++/* ----------------------------------------------------------------------
++ * probe
++ */
++
++static int bcm4773_cdev_init(struct bcm4773 *bcm, struct bcm4773_cdev *cd,
++			     const char *name,
++			     const struct file_operations *fops, size_t size)
++{
++	int ret;
++
++	cd->bcm = bcm;
++	mutex_init(&cd->lock);
++	init_waitqueue_head(&cd->wait);
++	ret = kfifo_alloc(&cd->fifo, size, GFP_KERNEL);
++	if (ret)
++		return ret;
++
++	cd->misc.minor = MISC_DYNAMIC_MINOR;
++	cd->misc.name = name;
++	cd->misc.fops = fops;
++	cd->misc.parent = bcm->dev;
++	ret = misc_register(&cd->misc);
++	if (ret)
++		kfifo_free(&cd->fifo);
++
++	return ret;
++}
++
++static void bcm4773_cdev_exit(struct bcm4773_cdev *cd)
++{
++	misc_deregister(&cd->misc);
++	kfifo_free(&cd->fifo);
++}
++
++static int bcm4773_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct bcm4773 *bcm;
++	int ret;
++
++	bcm = devm_kzalloc(dev, sizeof(*bcm), GFP_KERNEL);
++	if (!bcm)
++		return -ENOMEM;
++	bcm->dev = dev;
++	crc8_populate_msb(tl_crc_table, TL_CRC_POLY);
++	bcm->spi = spi;
++	spin_lock_init(&bcm->irq_lock);
++	mutex_init(&bcm->wlock);
++	INIT_WORK(&bcm->xfer_work, bcm4773_xfer_work);
++	spi_set_drvdata(spi, bcm);
++
++	bcm->host_req = devm_gpiod_get(dev, "host-req", GPIOD_IN);
++	if (IS_ERR(bcm->host_req))
++		return PTR_ERR(bcm->host_req);
++	bcm->mcu_req = devm_gpiod_get(dev, "mcu-req", GPIOD_OUT_LOW);
++	if (IS_ERR(bcm->mcu_req))
++		return PTR_ERR(bcm->mcu_req);
++	bcm->mcu_resp = devm_gpiod_get(dev, "mcu-resp", GPIOD_IN);
++	if (IS_ERR(bcm->mcu_resp))
++		return PTR_ERR(bcm->mcu_resp);
++	bcm->gps_en = devm_gpiod_get(dev, "gps-enable", GPIOD_OUT_LOW);
++	if (IS_ERR(bcm->gps_en))
++		return PTR_ERR(bcm->gps_en);
++
++	bcm->vdd = devm_regulator_get(dev, "vdd");
++	if (IS_ERR(bcm->vdd))
++		return PTR_ERR(bcm->vdd);
++
++	if (of_property_read_string(dev->of_node, "firmware-name",
++				    &bcm->patch_name))
++		bcm->patch_name = "bcm4773-sensorhub.patch";
++
++	bcm->tx = devm_kzalloc(dev, SSI_MAX_TX + 1, GFP_KERNEL | GFP_DMA);
++	bcm->rx = devm_kzalloc(dev, SSI_MAX_TX + 1, GFP_KERNEL | GFP_DMA);
++	if (!bcm->tx || !bcm->rx)
++		return -ENOMEM;
++
++	ret = kfifo_alloc(&bcm->txfifo, FIFO_SIZE, GFP_KERNEL);
++	if (ret)
++		return ret;
++
++	bcm->wq = alloc_workqueue("bcm4773", WQ_HIGHPRI | WQ_UNBOUND |
++				  WQ_MEM_RECLAIM, 1);
++	if (!bcm->wq) {
++		ret = -ENOMEM;
++		goto err_fifo;
++	}
++
++	bcm->irq = gpiod_to_irq(bcm->host_req);
++	if (bcm->irq < 0) {
++		ret = bcm->irq;
++		goto err_wq;
++	}
++	ret = request_irq(bcm->irq, bcm4773_irq,
++			  IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN, "bcm4773", bcm);
++	if (ret)
++		goto err_wq;
++
++	ret = bcm4773_set_power(bcm, true);
++	if (ret)
++		goto err_irq;
++
++	ret = bcm4773_cdev_init(bcm, &bcm->tty, "ttyBCM", &bcm4773_tty_fops,
++				FIFO_SIZE);
++	if (ret)
++		goto err_power;
++	ret = bcm4773_cdev_init(bcm, &bcm->sensor, "bbd_sensor",
++				&bcm4773_sensor_fops, BBD_FIFO_SIZE);
++	if (ret)
++		goto err_tty;
++	ret = bcm4773_cdev_init(bcm, &bcm->control, "bbd_control",
++				&bcm4773_control_fops, BBD_FIFO_SIZE);
++	if (ret)
++		goto err_sensor;
++
++	bcm->patch.minor = MISC_DYNAMIC_MINOR;
++	bcm->patch.name = "bbd_patch";
++	bcm->patch.fops = &bcm4773_patch_fops;
++	bcm->patch.parent = dev;
++	ret = misc_register(&bcm->patch);
++	if (ret)
++		goto err_control;
++
++	ret = bcm4773_ssp_init(bcm);
++	if (ret)
++		goto err_patch;
++
++	dev_info(dev, "BCM4773 sensor hub, patch %s\n", bcm->patch_name);
++	return 0;
++
++err_patch:
++	misc_deregister(&bcm->patch);
++err_control:
++	bcm4773_cdev_exit(&bcm->control);
++err_sensor:
++	bcm4773_cdev_exit(&bcm->sensor);
++err_tty:
++	bcm4773_cdev_exit(&bcm->tty);
++err_power:
++	bcm4773_set_power(bcm, false);
++err_irq:
++	free_irq(bcm->irq, bcm);
++err_wq:
++	destroy_workqueue(bcm->wq);
++err_fifo:
++	kfifo_free(&bcm->txfifo);
++	return ret;
++}
++
++static void bcm4773_stop(struct bcm4773 *bcm)
++{
++	bcm->stopping = true;
++	bcm4773_disable_irq(bcm);
++	cancel_work_sync(&bcm->xfer_work);
++}
++
++static void bcm4773_remove(struct spi_device *spi)
++{
++	struct bcm4773 *bcm = spi_get_drvdata(spi);
++
++	bcm4773_stop(bcm);
++	bcm4773_ssp_exit(bcm);
++	misc_deregister(&bcm->patch);
++	bcm4773_cdev_exit(&bcm->control);
++	bcm4773_cdev_exit(&bcm->sensor);
++	bcm4773_cdev_exit(&bcm->tty);
++	free_irq(bcm->irq, bcm);
++	destroy_workqueue(bcm->wq);
++	kfifo_free(&bcm->txfifo);
++	bcm4773_set_power(bcm, false);
++}
++
++static void bcm4773_shutdown(struct spi_device *spi)
++{
++	bcm4773_stop(spi_get_drvdata(spi));
++}
++
++static int bcm4773_suspend(struct device *dev)
++{
++	struct bcm4773 *bcm = dev_get_drvdata(dev);
++
++	if (bcm->ssp)
++		bcm4773_ssp_suspend(bcm->ssp);
++	/* the hub keeps running; host_req stays a wakeup source */
++	bcm4773_disable_irq(bcm);
++	flush_workqueue(bcm->wq);
++
++	return 0;
++}
++
++static int bcm4773_resume(struct device *dev)
++{
++	struct bcm4773 *bcm = dev_get_drvdata(dev);
++
++	bcm4773_enable_irq(bcm);
++	if (bcm->ssp)
++		bcm4773_ssp_resume(bcm->ssp);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(bcm4773_pm_ops, bcm4773_suspend,
++				bcm4773_resume);
++
++static const struct of_device_id bcm4773_of_match[] = {
++	{ .compatible = "brcm,bcm4773-sensorhub" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bcm4773_of_match);
++
++static const struct spi_device_id bcm4773_spi_id[] = {
++	{ "bcm4773-sensorhub" },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, bcm4773_spi_id);
++
++static struct spi_driver bcm4773_driver = {
++	.driver = {
++		.name = "bcm4773",
++		.of_match_table = bcm4773_of_match,
++		.pm = pm_sleep_ptr(&bcm4773_pm_ops),
++		.dev_groups = bcm4773_groups,
++	},
++	.id_table = bcm4773_spi_id,
++	.probe = bcm4773_probe,
++	.remove = bcm4773_remove,
++	.shutdown = bcm4773_shutdown,
++};
++module_spi_driver(bcm4773_driver);
++
++MODULE_DESCRIPTION("Broadcom BCM4773 sensor hub (Samsung BBD/SSP)");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/misc/bcm4773/bcm4773-ssp.c b/drivers/misc/bcm4773/bcm4773-ssp.c
+new file mode 100644
+index 000000000..3495a6210
+--- /dev/null
++++ b/drivers/misc/bcm4773/bcm4773-ssp.c
+@@ -0,0 +1,1038 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Samsung SSP sensor hub protocol over the BCM4773 (Galaxy S8/S8+/Note 8):
++ * the sensors as IIO devices
++ *
++ * The AP sends the hub 9-byte instructions {u8 cmd, le16 length,
++ * le16 options, le32 data}; the hub answers with a 4-byte header
++ * {le16 options, le16 length}: for a read, the data follows; for a write,
++ * it asks for the payload. The hub sends sensor data unasked
++ * (HUB2AP_WRITE), as a list of {inst, ...} records.
++ *
++ * A sensor is switched on when its IIO device is read and switched off
++ * again after a few idle seconds, so pollers like iio-sensor-proxy work
++ * without keeping all the sensors running.
++ *
++ * Based on Samsung's 4.4 drivers/sensorhub/brcm (ssp_*.c).
++ */
++
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/iio/iio.h>
++#include <linux/jiffies.h>
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/slab.h>
++#include <linux/spi/spi.h>
++#include <linux/timekeeping.h>
++#include <linux/unaligned.h>
++
++#include "bcm4773.h"
++
++/* instruction options */
++#define AP2HUB_READ		0
++#define AP2HUB_WRITE		1
++#define HUB2AP_WRITE		2
++#define AP2HUB_RETURN		BIT(2)
++#define SSP_TYPE_MASK		0x3
++
++/* AP -> hub */
++#define INST_SENSOR_ADD		0xa1
++#define INST_SENSOR_REMOVE	0xa2
++#define INST_REMOVE_ALL		0xa3
++#define INST_CHANGE_DELAY	0xa4
++#define INST_CURRENT_TIMESTAMP	0xa7
++#define AP_STATUS_WAKEUP	0xd1
++#define AP_STATUS_SLEEP		0xd2
++#define AP_STATUS_RESUME	0xd3
++#define AP_STATUS_SUSPEND	0xd4
++#define AP_GLASS_TYPE		0xec
++#define AP_WHOAMI		0x0f
++#define AP_FIRMWARE_REV		0xf0
++#define AP_SENSOR_FORMATION	0xf1
++#define AP_PROX_THRESHOLD	0xf2
++#define AP_SENSOR_SCANNING	0xf4
++#define AP_MAG_STATIC_MATRIX	0xfd
++
++/* hub -> AP records */
++#define MSG2AP_LIBRARY_DATA	0x01
++#define MSG2AP_DEBUG_DATA	0x03
++#define MSG2AP_META_DATA	0x05
++#define MSG2AP_TIME_SYNC	0x06
++#define MSG2AP_GYRO_CAL		0x08
++#define MSG2AP_SENSOR_INIT_DONE	0x0a
++#define MSG2AP_SCONTEXT_DATA	0x0c
++#define MSG2AP_BYPASS_DATA	0x37
++#define MSG2AP_TIMESTAMP_OFFSET	0xa8
++
++#define SSP_DEVICE_ID		0x55
++#define SSP_HDR_LEN		9
++#define SSP_TIMEOUT_MS		1000
++#define SSP_IDLE_MS		5000
++#define SSP_MAX_DATA		2048
++
++/* the hub's sensor types */
++enum {
++	SSP_ACCEL = 0,
++	SSP_GYRO = 1,
++	SSP_MAG_UNCAL = 2,
++	SSP_MAG_RAW = 3,
++	SSP_MAG = 4,
++	SSP_PRESSURE = 5,
++	SSP_GESTURE = 6,
++	SSP_PROX = 7,
++	SSP_TEMP_HUMIDITY = 8,
++	SSP_LIGHT = 9,
++	SSP_PROX_RAW = 10,
++	SSP_ORIENTATION = 12,
++	SSP_STEP_DETECTOR = 13,
++	SSP_SIG_MOTION = 14,
++	SSP_GYRO_UNCAL = 15,
++	SSP_GAME_ROTATION = 16,
++	SSP_ROTATION = 17,
++	SSP_STEP_COUNTER = 18,
++	SSP_SHAKE_CAM = 23,
++	SSP_LIGHT_IR = 24,
++	SSP_INTERRUPT_GYRO = 25,
++	SSP_TILT = 26,
++	SSP_PICKUP = 27,
++	SSP_PROX_ALERT = 30,
++	SSP_LIGHT_FLICKER = 31,
++	SSP_LIGHT_CCT = 32,
++	SSP_ACCEL_UNCAL = 33,
++	SSP_WAKE_UP_MOTION = 36,
++	SSP_SENSOR_MAX = 37,
++};
++
++/*
++ * the length of each sensor's data in a BYPASS_DATA record (for the
++ * dream/great firmware: lux reporting light, magnetometer overflow byte)
++ */
++static const u8 ssp_data_len[SSP_SENSOR_MAX] = {
++	[SSP_ACCEL] = 6,
++	[SSP_GYRO] = 12,
++	[SSP_MAG_UNCAL] = 13,
++	[SSP_MAG_RAW] = 6,
++	[SSP_MAG] = 8,
++	[SSP_PRESSURE] = 6,
++	[SSP_GESTURE] = 20,
++	[SSP_PROX] = 3,
++	[SSP_TEMP_HUMIDITY] = 5,
++	[SSP_LIGHT] = 18,
++	[SSP_PROX_RAW] = 2,
++	[SSP_STEP_DETECTOR] = 1,
++	[SSP_SIG_MOTION] = 1,
++	[SSP_GYRO_UNCAL] = 24,
++	[SSP_GAME_ROTATION] = 17,
++	[SSP_ROTATION] = 17,
++	[SSP_STEP_COUNTER] = 4,
++	[SSP_SHAKE_CAM] = 1,
++	[SSP_LIGHT_IR] = 12,
++	[SSP_INTERRUPT_GYRO] = 12,
++	[SSP_TILT] = 1,
++	[SSP_PICKUP] = 1,
++	[SSP_PROX_ALERT] = 3,
++	[SSP_LIGHT_FLICKER] = 2,
++	[SSP_LIGHT_CCT] = 18,
++	[SSP_ACCEL_UNCAL] = 12,
++	[SSP_WAKE_UP_MOTION] = 1,
++};
++
++/* prox thresholds for the TMD4906 (vendor PROX_AUTOCAL_AMS defaults) */
++#define PROX_HI_THRESH		2400
++#define PROX_LO_THRESH		1600
++#define PROX_DETECT_HI_THRESH	16368
++#define PROX_DETECT_LO_THRESH	1000
++
++struct bcm4773_ssp;
++
++struct ssp_sensor {
++	struct bcm4773_ssp *ssp;
++	int type;
++	const char *name;
++	bool enabled;
++	bool have_data;
++	unsigned int skip;		/* samples to drop after enabling */
++	unsigned long last_read;	/* jiffies */
++	u32 delay_ms;
++	s32 val[6];
++	struct completion data_done;
++	struct iio_dev *indio_dev;
++};
++
++struct bcm4773_ssp {
++	struct bcm4773 *bcm;
++	struct device *dev;
++
++	struct mutex lock;		/* one instruction at a time, sensors */
++	spinlock_t msg_lock;		/* protects msg */
++	struct ssp_msg *msg;		/* the instruction waiting for the hub */
++
++	/* receive state */
++	u8 rxbuf[SSP_MAX_DATA];
++	size_t rxlen;
++	size_t required;
++	bool in_body;
++	u16 opts;
++	unsigned int frames;
++
++	bool ready;			/* hub firmware runs (ESW:READY) */
++	bool initialized;		/* our setup done */
++	u64 sensor_state;		/* sensors the hub has */
++	u32 fw_rev;
++	struct work_struct init_work;
++	struct delayed_work idle_work;
++
++	u8 acc_pos, mag_pos, glass_type;
++	u8 mag_matrix[27];
++	bool have_mag_matrix;
++
++	struct ssp_sensor *sensors[6];
++	int nsensors;
++};
++
++struct ssp_msg {
++	u8 cmd;
++	u16 options;		/* what the hub answers with */
++	u32 data;
++	u8 *buf;
++	u16 len;
++	struct completion done;
++	int status;
++};
++
++static void ssp_finish(struct bcm4773_ssp *ssp, int status)
++{
++	struct ssp_msg *msg;
++
++	spin_lock(&ssp->msg_lock);
++	msg = ssp->msg;
++	ssp->msg = NULL;
++	spin_unlock(&ssp->msg_lock);
++	if (msg) {
++		msg->status = status;
++		complete(&msg->done);
++	}
++}
++
++/* send an instruction; ssp->lock held */
++static int ssp_xfer(struct bcm4773_ssp *ssp, u8 cmd, u16 options, u32 data,
++		    void *buf, u16 len)
++{
++	struct ssp_msg msg = {
++		.cmd = cmd,
++		.options = options,
++		.data = data,
++		.buf = buf,
++		.len = len,
++	};
++	u8 hdr[SSP_HDR_LEN];
++	int ret;
++
++	if (!ssp->ready)
++		return -ENODEV;
++
++	hdr[0] = cmd;
++	put_unaligned_le16(len, hdr + 1);
++	put_unaligned_le16(options, hdr + 3);
++	put_unaligned_le32(data, hdr + 5);
++
++	/* a write without payload gets no answer */
++	if (!len)
++		return bcm4773_send_sensor_packet(ssp->bcm, hdr, sizeof(hdr));
++
++	init_completion(&msg.done);
++	spin_lock(&ssp->msg_lock);
++	ssp->msg = &msg;
++	spin_unlock(&ssp->msg_lock);
++
++	ret = bcm4773_send_sensor_packet(ssp->bcm, hdr, sizeof(hdr));
++	if (!ret &&
++	    !wait_for_completion_timeout(&msg.done,
++					 msecs_to_jiffies(SSP_TIMEOUT_MS)))
++		ret = -ETIMEDOUT;
++
++	spin_lock(&ssp->msg_lock);
++	if (ssp->msg == &msg)
++		ssp->msg = NULL;
++	spin_unlock(&ssp->msg_lock);
++
++	if (ret) {
++		dev_err(ssp->dev, "instruction %#x: %d\n", cmd, ret);
++		return ret;
++	}
++	return msg.status;
++}
++
++static int ssp_read(struct bcm4773_ssp *ssp, u8 cmd, void *buf, u16 len)
++{
++	return ssp_xfer(ssp, cmd, AP2HUB_READ, 0, buf, len);
++}
++
++static int ssp_write(struct bcm4773_ssp *ssp, u8 cmd, const void *buf,
++		     u16 len)
++{
++	return ssp_xfer(ssp, cmd, AP2HUB_WRITE, 0, (void *)buf, len);
++}
++
++/* a sensor instruction: {type, payload} */
++static int ssp_sensor_inst(struct bcm4773_ssp *ssp, u8 inst, int type,
++			   const void *payload, u16 len)
++{
++	u8 buf[16];
++
++	buf[0] = type;
++	memcpy(buf + 1, payload, len);
++	return ssp_write(ssp, inst, buf, len + 1);
++}
++
++static int ssp_sensor_add(struct ssp_sensor *s)
++{
++	u8 p[9] = { };
++
++	put_unaligned_le32(s->delay_ms, p);	/* period */
++	put_unaligned_le32(0, p + 4);		/* max batch latency */
++	p[8] = 0;				/* batch options */
++
++	/* the barometer's first report is a fixed value, not a sample */
++	s->skip = s->type == SSP_PRESSURE;
++
++	if (s->type == SSP_PROX) {
++		u8 t[8];
++
++		put_unaligned_be16(PROX_HI_THRESH, t);
++		put_unaligned_be16(PROX_LO_THRESH, t + 2);
++		put_unaligned_be16(PROX_DETECT_HI_THRESH, t + 4);
++		put_unaligned_be16(PROX_DETECT_LO_THRESH, t + 6);
++		ssp_write(s->ssp, AP_PROX_THRESHOLD, t, sizeof(t));
++	}
++
++	return ssp_sensor_inst(s->ssp, INST_SENSOR_ADD, s->type, p, sizeof(p));
++}
++
++static int ssp_sensor_remove(struct ssp_sensor *s)
++{
++	u8 p[4];
++
++	put_unaligned_le32(s->delay_ms, p);
++	return ssp_sensor_inst(s->ssp, INST_SENSOR_REMOVE, s->type, p,
++			       sizeof(p));
++}
++
++static void ssp_send_timestamp(struct bcm4773_ssp *ssp)
++{
++	u8 buf[SSP_HDR_LEN + 8];
++
++	buf[0] = INST_CURRENT_TIMESTAMP;
++	put_unaligned_le16(8, buf + 1);
++	put_unaligned_le16(AP2HUB_WRITE, buf + 3);
++	put_unaligned_le32(0, buf + 5);
++	put_unaligned_le64(ktime_get_boottime_ns(), buf + SSP_HDR_LEN);
++	bcm4773_send_sensor_packet(ssp->bcm, buf, sizeof(buf));
++}
++
++/* ----------------------------------------------------------------------
++ * from the hub
++ */
++
++static struct ssp_sensor *ssp_find_sensor(struct bcm4773_ssp *ssp, int type)
++{
++	int i;
++
++	for (i = 0; i < ssp->nsensors; i++)
++		if (ssp->sensors[i]->type == type)
++			return ssp->sensors[i];
++	return NULL;
++}
++
++static void ssp_sensor_data(struct bcm4773_ssp *ssp, int type, const u8 *d)
++{
++	struct ssp_sensor *s = ssp_find_sensor(ssp, type);
++
++	if (!s)
++		return;
++	if (s->skip) {
++		s->skip--;
++		return;
++	}
++
++	switch (type) {
++	case SSP_ACCEL:
++		s->val[0] = (s16)get_unaligned_le16(d);
++		s->val[1] = (s16)get_unaligned_le16(d + 2);
++		s->val[2] = (s16)get_unaligned_le16(d + 4);
++		break;
++	case SSP_GYRO:
++		s->val[0] = (s32)get_unaligned_le32(d);
++		s->val[1] = (s32)get_unaligned_le32(d + 4);
++		s->val[2] = (s32)get_unaligned_le32(d + 8);
++		break;
++	case SSP_MAG:
++		s->val[0] = (s16)get_unaligned_le16(d);
++		s->val[1] = (s16)get_unaligned_le16(d + 2);
++		s->val[2] = (s16)get_unaligned_le16(d + 4);
++		s->val[3] = d[6];	/* accuracy */
++		break;
++	case SSP_PRESSURE:
++		s->val[0] = (s32)get_unaligned_le32(d);
++		s->val[1] = (s16)get_unaligned_le16(d + 4);
++		break;
++	case SSP_LIGHT:
++		s->val[0] = get_unaligned_le32(d);		/* lux */
++		s->val[1] = (s32)get_unaligned_le32(d + 4);	/* cct */
++		s->val[2] = get_unaligned_le16(d + 8);		/* r */
++		s->val[3] = get_unaligned_le16(d + 10);		/* g */
++		s->val[4] = get_unaligned_le16(d + 12);		/* b */
++		s->val[5] = get_unaligned_le16(d + 14);		/* w */
++		break;
++	case SSP_PROX:
++		s->val[0] = d[0];				/* state */
++		s->val[1] = get_unaligned_le16(d + 1);		/* adc */
++		break;
++	}
++	s->have_data = true;
++	complete(&s->data_done);
++}
++
++static void ssp_parse_frame(struct bcm4773_ssp *ssp, const u8 *d, size_t len)
++{
++	size_t i = 0;
++	u8 inst = 0;
++	u16 l;
++
++	while (i < len) {
++		inst = d[i++];
++		switch (inst) {
++		case MSG2AP_BYPASS_DATA: {
++			int type;
++
++			if (i >= len)
++				goto bad;
++			type = d[i++];
++			if (type >= SSP_SENSOR_MAX || !ssp_data_len[type] ||
++			    i + ssp_data_len[type] + 8 > len)
++				goto bad;
++			ssp_sensor_data(ssp, type, d + i);
++			i += ssp_data_len[type] + 8;	/* data, timestamp */
++			break;
++		}
++		case MSG2AP_SENSOR_INIT_DONE:
++			dev_info(ssp->dev, "hub sensor init done\n");
++			break;
++		case MSG2AP_DEBUG_DATA:
++			if (i + 2 > len)
++				goto bad;
++			l = get_unaligned_le16(d + i);
++			i += 2;
++			if (!l || i + l > len)
++				goto bad;
++			dev_dbg(ssp->dev, "hub: %.*s\n", l, d + i);
++			i += l;
++			break;
++		case MSG2AP_LIBRARY_DATA:
++			if (i + 2 > len)
++				goto bad;
++			l = get_unaligned_le16(d + i);
++			i += 2 + l;
++			break;
++		case MSG2AP_META_DATA:
++			i += 2;
++			break;
++		case MSG2AP_TIME_SYNC:
++			break;
++		case MSG2AP_GYRO_CAL:
++			i += 12;
++			break;
++		case MSG2AP_SCONTEXT_DATA:
++			i += 72;
++			break;
++		case MSG2AP_TIMESTAMP_OFFSET:
++			i += 8;
++			break;
++		default:
++			goto bad;
++		}
++	}
++	return;
++bad:
++	dev_dbg_ratelimited(ssp->dev, "hub record %#x not parsed (%zu/%zu)\n",
++			    inst, i, len);
++}
++
++/* bytes from the hub, a stream of {header, body} */
++void bcm4773_ssp_on_packet(struct bcm4773_ssp *ssp, const u8 *buf, size_t len)
++{
++	while (len) {
++		size_t n = min(len, ssp->required);
++		struct ssp_msg *msg;
++
++		if (ssp->rxlen + n > sizeof(ssp->rxbuf)) {
++			dev_err(ssp->dev, "packet too long, dropped\n");
++			ssp->rxlen = 0;
++			ssp->required = 4;
++			ssp->in_body = false;
++			return;
++		}
++		memcpy(ssp->rxbuf + ssp->rxlen, buf, n);
++		ssp->rxlen += n;
++		ssp->required -= n;
++		buf += n;
++		len -= n;
++		if (ssp->required)
++			continue;
++
++		if (!ssp->in_body) {
++			u16 blen = get_unaligned_le16(ssp->rxbuf + 2);
++
++			ssp->opts = get_unaligned_le16(ssp->rxbuf);
++			ssp->rxlen = 0;
++			ssp->required = 4;
++
++			spin_lock(&ssp->msg_lock);
++			msg = ssp->msg;
++			spin_unlock(&ssp->msg_lock);
++
++			switch (ssp->opts & SSP_TYPE_MASK) {
++			case AP2HUB_READ:
++				if (!msg || msg->options != ssp->opts) {
++					dev_err(ssp->dev, "unexpected read %#x\n",
++						ssp->opts);
++					break;
++				}
++				ssp->required = msg->len;
++				ssp->in_body = true;
++				break;
++			case AP2HUB_WRITE:
++				if (!msg || msg->options != ssp->opts) {
++					dev_err(ssp->dev, "unexpected write %#x\n",
++						ssp->opts);
++					break;
++				}
++				bcm4773_send_sensor_packet(ssp->bcm, msg->buf,
++							   msg->len);
++				if (ssp->opts & AP2HUB_RETURN) {
++					/* the hub answers with one byte */
++					msg->options = AP2HUB_READ |
++						       AP2HUB_RETURN;
++					msg->len = 1;
++				} else {
++					ssp_finish(ssp, 0);
++				}
++				break;
++			case HUB2AP_WRITE:
++				if (!blen || blen > sizeof(ssp->rxbuf))
++					break;
++				ssp->required = blen;
++				ssp->in_body = true;
++				if (++ssp->frames % 3 == 0)
++					ssp_send_timestamp(ssp);
++				break;
++			default:
++				dev_err(ssp->dev, "bad header %#x\n", ssp->opts);
++				break;
++			}
++			continue;
++		}
++
++		/* body complete */
++		if ((ssp->opts & SSP_TYPE_MASK) == HUB2AP_WRITE) {
++			ssp_parse_frame(ssp, ssp->rxbuf, ssp->rxlen);
++		} else {
++			spin_lock(&ssp->msg_lock);
++			msg = ssp->msg;
++			if (msg && msg->buf)
++				memcpy(msg->buf, ssp->rxbuf,
++				       min_t(size_t, ssp->rxlen, msg->len));
++			spin_unlock(&ssp->msg_lock);
++			ssp_finish(ssp, 0);
++		}
++		ssp->rxlen = 0;
++		ssp->required = 4;
++		ssp->in_body = false;
++	}
++}
++
++/* ----------------------------------------------------------------------
++ * hub setup, after every patch download
++ */
++
++static void ssp_init_work(struct work_struct *work)
++{
++	struct bcm4773_ssp *ssp = container_of(work, struct bcm4773_ssp,
++					       init_work);
++	u8 id = 0, pos[3];
++	__le32 state[2] = { };
++	__le32 rev = 0;
++	int ret, i, tries;
++
++	mutex_lock(&ssp->lock);
++	if (!ssp->ready)
++		goto out;
++
++	for (tries = 0; tries < 3; tries++) {
++		ret = ssp_read(ssp, AP_WHOAMI, &id, 1);
++		if (!ret && id == SSP_DEVICE_ID)
++			break;
++		usleep_range(5000, 6000);
++	}
++	if (id != SSP_DEVICE_ID) {
++		dev_err(ssp->dev, "hub id %#x (%d), expected %#x\n", id, ret,
++			SSP_DEVICE_ID);
++		goto out;
++	}
++
++	pos[0] = ssp->acc_pos;
++	pos[1] = ssp->acc_pos;
++	pos[2] = ssp->mag_pos;
++	ret = ssp_write(ssp, AP_SENSOR_FORMATION, pos, sizeof(pos));
++	if (ret)
++		goto out;
++
++	ssp_write(ssp, AP_GLASS_TYPE, &ssp->glass_type, 1);
++
++	ret = ssp_read(ssp, AP_SENSOR_SCANNING, state, sizeof(state));
++	if (ret)
++		goto out;
++	ssp->sensor_state = le32_to_cpu(state[0]) |
++			    (u64)le32_to_cpu(state[1]) << 32;
++
++	if (ssp->have_mag_matrix)
++		ssp_write(ssp, AP_MAG_STATIC_MATRIX, ssp->mag_matrix,
++			  sizeof(ssp->mag_matrix));
++
++	ssp_read(ssp, AP_FIRMWARE_REV, &rev, sizeof(rev));
++	ssp->fw_rev = le32_to_cpu(rev);
++
++	ssp->initialized = true;
++	dev_info(ssp->dev, "hub ready, firmware %u, sensors %#llx\n",
++		 ssp->fw_rev, ssp->sensor_state);
++
++	/* the hub forgot everything: switch the running sensors on again */
++	for (i = 0; i < ssp->nsensors; i++)
++		if (ssp->sensors[i]->enabled)
++			ssp_sensor_add(ssp->sensors[i]);
++out:
++	mutex_unlock(&ssp->lock);
++}
++
++void bcm4773_ssp_on_mcu_ready(struct bcm4773_ssp *ssp, bool ready)
++{
++	ssp->ready = ready;
++	ssp->initialized = false;
++	ssp->rxlen = 0;
++	ssp->required = 4;
++	ssp->in_body = false;
++	if (ready)
++		schedule_work(&ssp->init_work);
++	else
++		ssp_finish(ssp, -ENODEV);
++}
++
++/* switch off the sensors nobody read for a while */
++static void ssp_idle_work(struct work_struct *work)
++{
++	struct bcm4773_ssp *ssp = container_of(to_delayed_work(work),
++					       struct bcm4773_ssp, idle_work);
++	bool active = false;
++	int i;
++
++	mutex_lock(&ssp->lock);
++	for (i = 0; i < ssp->nsensors; i++) {
++		struct ssp_sensor *s = ssp->sensors[i];
++
++		if (!s->enabled)
++			continue;
++		if (time_after(jiffies, s->last_read +
++			       msecs_to_jiffies(SSP_IDLE_MS))) {
++			if (ssp->initialized)
++				ssp_sensor_remove(s);
++			s->enabled = false;
++			s->have_data = false;
++		} else {
++			active = true;
++		}
++	}
++	mutex_unlock(&ssp->lock);
++
++	if (active)
++		schedule_delayed_work(&ssp->idle_work,
++				      msecs_to_jiffies(SSP_IDLE_MS));
++}
++
++void bcm4773_ssp_suspend(struct bcm4773_ssp *ssp)
++{
++	mutex_lock(&ssp->lock);
++	if (ssp->initialized)
++		ssp_xfer(ssp, AP_STATUS_SUSPEND, AP2HUB_WRITE, 0, NULL, 0);
++	mutex_unlock(&ssp->lock);
++}
++
++void bcm4773_ssp_resume(struct bcm4773_ssp *ssp)
++{
++	mutex_lock(&ssp->lock);
++	if (ssp->initialized)
++		ssp_xfer(ssp, AP_STATUS_RESUME, AP2HUB_WRITE, 0, NULL, 0);
++	mutex_unlock(&ssp->lock);
++}
++
++/* ----------------------------------------------------------------------
++ * IIO
++ */
++
++/* switch the sensor on if needed and wait for its first data */
++static int ssp_sensor_get(struct ssp_sensor *s)
++{
++	struct bcm4773_ssp *ssp = s->ssp;
++	int ret = 0;
++
++	mutex_lock(&ssp->lock);
++	s->last_read = jiffies;
++	if (!ssp->initialized) {
++		mutex_unlock(&ssp->lock);
++		return -EAGAIN;
++	}
++	if (!(ssp->sensor_state & BIT_ULL(s->type))) {
++		mutex_unlock(&ssp->lock);
++		return -ENODEV;
++	}
++	if (!s->enabled) {
++		reinit_completion(&s->data_done);
++		s->have_data = false;
++		ret = ssp_sensor_add(s);
++		if (!ret)
++			s->enabled = true;
++		schedule_delayed_work(&ssp->idle_work,
++				      msecs_to_jiffies(SSP_IDLE_MS));
++	}
++	mutex_unlock(&ssp->lock);
++	if (ret)
++		return ret;
++
++	/* on-change sensors (light, proximity) may take a while */
++	if (!s->have_data &&
++	    !wait_for_completion_timeout(&s->data_done,
++					 msecs_to_jiffies(1000)))
++		return -EAGAIN;
++
++	return 0;
++}
++
++static int ssp_read_raw(struct iio_dev *indio_dev,
++			struct iio_chan_spec const *chan,
++			int *val, int *val2, long mask)
++{
++	struct ssp_sensor *s = iio_priv(indio_dev);
++	int ret;
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++	case IIO_CHAN_INFO_PROCESSED:
++		ret = ssp_sensor_get(s);
++		if (ret)
++			return ret;
++		*val = s->val[chan->address];
++		return IIO_VAL_INT;
++	case IIO_CHAN_INFO_SCALE:
++		switch (chan->type) {
++		case IIO_ACCEL:
++			/* 4096 LSB/g */
++			*val = 0;
++			*val2 = 2394;		/* 9.80665 / 4096 m/s^2 */
++			return IIO_VAL_INT_PLUS_MICRO;
++		case IIO_ANGL_VEL:
++			/*
++			 * 1/1000 LSB of the LSM6DSL at 35 mdps/LSB, as the
++			 * vendor HAL: 0.035 * pi / 180 / 1000 rad/s
++			 */
++			*val = 1;
++			*val2 = 1637022;
++			return IIO_VAL_FRACTIONAL;
++		case IIO_MAGN:
++			/* AK09916C: 0.06 uT/LSB (vendor HAL), in gauss */
++			*val = 0;
++			*val2 = 600;
++			return IIO_VAL_INT_PLUS_MICRO;
++		case IIO_PRESSURE:
++			/* 4096 LSB/hPa, in kPa */
++			*val = 1;
++			*val2 = 40960;
++			return IIO_VAL_FRACTIONAL;
++		default:
++			return -EINVAL;
++		}
++	case IIO_CHAN_INFO_SAMP_FREQ:
++		*val = 1000 / s->delay_ms;
++		return IIO_VAL_INT;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int ssp_write_raw(struct iio_dev *indio_dev,
++			 struct iio_chan_spec const *chan,
++			 int val, int val2, long mask)
++{
++	struct ssp_sensor *s = iio_priv(indio_dev);
++	struct bcm4773_ssp *ssp = s->ssp;
++	int ret = 0;
++
++	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
++		return -EINVAL;
++	if (val < 1 || val > 200)
++		return -EINVAL;
++
++	mutex_lock(&ssp->lock);
++	s->delay_ms = 1000 / val;
++	if (s->enabled && ssp->initialized) {
++		u8 p[9] = { };
++
++		put_unaligned_le32(s->delay_ms, p);
++		ret = ssp_sensor_inst(ssp, INST_CHANGE_DELAY, s->type, p,
++				      sizeof(p));
++	}
++	mutex_unlock(&ssp->lock);
++
++	return ret;
++}
++
++static const struct iio_info ssp_iio_info = {
++	.read_raw = ssp_read_raw,
++	.write_raw = ssp_write_raw,
++};
++
++#define SSP_AXIS(_type, _axis, _addr) {					\
++	.type = _type,							\
++	.modified = 1,							\
++	.channel2 = IIO_MOD_##_axis,					\
++	.address = _addr,						\
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),			\
++	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE) |		\
++				    BIT(IIO_CHAN_INFO_SAMP_FREQ),	\
++}
++
++static const struct iio_chan_spec ssp_accel_channels[] = {
++	SSP_AXIS(IIO_ACCEL, X, 0),
++	SSP_AXIS(IIO_ACCEL, Y, 1),
++	SSP_AXIS(IIO_ACCEL, Z, 2),
++};
++
++static const struct iio_chan_spec ssp_gyro_channels[] = {
++	SSP_AXIS(IIO_ANGL_VEL, X, 0),
++	SSP_AXIS(IIO_ANGL_VEL, Y, 1),
++	SSP_AXIS(IIO_ANGL_VEL, Z, 2),
++};
++
++static const struct iio_chan_spec ssp_magn_channels[] = {
++	SSP_AXIS(IIO_MAGN, X, 0),
++	SSP_AXIS(IIO_MAGN, Y, 1),
++	SSP_AXIS(IIO_MAGN, Z, 2),
++};
++
++static const struct iio_chan_spec ssp_pressure_channels[] = {
++	{
++		.type = IIO_PRESSURE,
++		.address = 0,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
++				      BIT(IIO_CHAN_INFO_SCALE),
++		.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),
++	},
++};
++
++static const struct iio_chan_spec ssp_light_channels[] = {
++	{
++		.type = IIO_LIGHT,
++		.address = 0,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED),
++	},
++	{
++		.type = IIO_INTENSITY,
++		.modified = 1,
++		.channel2 = IIO_MOD_LIGHT_RED,
++		.address = 2,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++	},
++	{
++		.type = IIO_INTENSITY,
++		.modified = 1,
++		.channel2 = IIO_MOD_LIGHT_GREEN,
++		.address = 3,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++	},
++	{
++		.type = IIO_INTENSITY,
++		.modified = 1,
++		.channel2 = IIO_MOD_LIGHT_BLUE,
++		.address = 4,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++	},
++	{
++		.type = IIO_INTENSITY,
++		.modified = 1,
++		.channel2 = IIO_MOD_LIGHT_CLEAR,
++		.address = 5,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++	},
++	{
++		.type = IIO_CCT,
++		.address = 1,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED),
++	},
++};
++
++/* in_proximity_nearlevel, for iio-sensor-proxy: the hub's own threshold */
++static ssize_t ssp_prox_nearlevel(struct iio_dev *indio_dev, uintptr_t priv,
++				  const struct iio_chan_spec *chan, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", PROX_HI_THRESH);
++}
++
++static const struct iio_chan_spec_ext_info ssp_prox_ext_info[] = {
++	{
++		.name = "nearlevel",
++		.shared = IIO_SEPARATE,
++		.read = ssp_prox_nearlevel,
++	},
++	{ }
++};
++
++static const struct iio_chan_spec ssp_prox_channels[] = {
++	{
++		/* the hub's ADC value: higher is nearer */
++		.type = IIO_PROXIMITY,
++		.address = 1,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++		.ext_info = ssp_prox_ext_info,
++	},
++};
++
++struct ssp_sensor_desc {
++	int type;
++	const char *name;
++	const struct iio_chan_spec *channels;
++	int num_channels;
++	u32 delay_ms;
++};
++
++static const struct ssp_sensor_desc ssp_sensor_descs[] = {
++	{ SSP_ACCEL, "ssp-accel", ssp_accel_channels,
++	  ARRAY_SIZE(ssp_accel_channels), 66 },
++	{ SSP_GYRO, "ssp-gyro", ssp_gyro_channels,
++	  ARRAY_SIZE(ssp_gyro_channels), 66 },
++	{ SSP_MAG, "ssp-magn", ssp_magn_channels,
++	  ARRAY_SIZE(ssp_magn_channels), 66 },
++	{ SSP_PRESSURE, "ssp-pressure", ssp_pressure_channels,
++	  ARRAY_SIZE(ssp_pressure_channels), 200 },
++	{ SSP_LIGHT, "ssp-light", ssp_light_channels,
++	  ARRAY_SIZE(ssp_light_channels), 200 },
++	{ SSP_PROX, "ssp-proximity", ssp_prox_channels,
++	  ARRAY_SIZE(ssp_prox_channels), 200 },
++};
++
++/* ----------------------------------------------------------------------
++ * sysfs
++ */
++
++static ssize_t hub_firmware_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct bcm4773 *bcm = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", bcm->ssp->fw_rev);
++}
++static DEVICE_ATTR_RO(hub_firmware);
++
++static ssize_t hub_sensors_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct bcm4773 *bcm = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%#llx\n", bcm->ssp->sensor_state);
++}
++static DEVICE_ATTR_RO(hub_sensors);
++
++static struct attribute *ssp_attrs[] = {
++	&dev_attr_hub_firmware.attr,
++	&dev_attr_hub_sensors.attr,
++	NULL
++};
++
++static const struct attribute_group ssp_group = {
++	.attrs = ssp_attrs,
++};
++
++int bcm4773_ssp_init(struct bcm4773 *bcm)
++{
++	struct device *dev = bcm->dev;
++	struct bcm4773_ssp *ssp;
++	u32 v;
++	int i, ret;
++
++	ssp = devm_kzalloc(dev, sizeof(*ssp), GFP_KERNEL);
++	if (!ssp)
++		return -ENOMEM;
++	ssp->bcm = bcm;
++	ssp->dev = dev;
++	mutex_init(&ssp->lock);
++	spin_lock_init(&ssp->msg_lock);
++	ssp->required = 4;
++	INIT_WORK(&ssp->init_work, ssp_init_work);
++	INIT_DELAYED_WORK(&ssp->idle_work, ssp_idle_work);
++
++	if (!of_property_read_u32(dev->of_node, "samsung,accel-position", &v))
++		ssp->acc_pos = v;
++	if (!of_property_read_u32(dev->of_node, "samsung,mag-position", &v))
++		ssp->mag_pos = v;
++	if (!of_property_read_u32(dev->of_node, "samsung,glass-type", &v))
++		ssp->glass_type = v;
++	ssp->have_mag_matrix = !of_property_read_u8_array(dev->of_node,
++				"samsung,mag-matrix", ssp->mag_matrix,
++				sizeof(ssp->mag_matrix));
++
++	for (i = 0; i < ARRAY_SIZE(ssp_sensor_descs); i++) {
++		const struct ssp_sensor_desc *d = &ssp_sensor_descs[i];
++		struct iio_dev *indio_dev;
++		struct ssp_sensor *s;
++
++		indio_dev = devm_iio_device_alloc(dev, sizeof(*s));
++		if (!indio_dev)
++			return -ENOMEM;
++		s = iio_priv(indio_dev);
++		s->ssp = ssp;
++		s->type = d->type;
++		s->name = d->name;
++		s->delay_ms = d->delay_ms;
++		s->indio_dev = indio_dev;
++		init_completion(&s->data_done);
++
++		indio_dev->name = d->name;
++		indio_dev->info = &ssp_iio_info;
++		indio_dev->modes = INDIO_DIRECT_MODE;
++		indio_dev->channels = d->channels;
++		indio_dev->num_channels = d->num_channels;
++
++		ssp->sensors[ssp->nsensors++] = s;
++	}
++
++	bcm->ssp = ssp;
++	for (i = 0; i < ssp->nsensors; i++) {
++		struct iio_dev *indio_dev = ssp->sensors[i]->indio_dev;
++
++		ret = devm_iio_device_register(dev, indio_dev);
++		if (ret)
++			return ret;
++	}
++
++	return devm_device_add_group(dev, &ssp_group);
++}
++
++void bcm4773_ssp_exit(struct bcm4773 *bcm)
++{
++	struct bcm4773_ssp *ssp = bcm->ssp;
++
++	if (!ssp)
++		return;
++	ssp->ready = false;
++	cancel_work_sync(&ssp->init_work);
++	cancel_delayed_work_sync(&ssp->idle_work);
++}
+diff --git a/drivers/misc/bcm4773/bcm4773.h b/drivers/misc/bcm4773/bcm4773.h
+new file mode 100644
+index 000000000..5025ec443
+--- /dev/null
++++ b/drivers/misc/bcm4773/bcm4773.h
+@@ -0,0 +1,95 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Broadcom BCM4773 GNSS + sensor hub of the Samsung Galaxy S8/S8+/Note 8
++ *
++ * Based on Samsung's 4.4 drivers/sensorhub/brcm (bcm_gps_spi.c, bbd.c,
++ * bbd_rpc_lh.c, ssp_*.c), Copyright 2014-2015 Broadcom Corporation and
++ * Samsung Electronics.
++ */
++#ifndef __BCM4773_H__
++#define __BCM4773_H__
++
++#include <linux/kfifo.h>
++#include <linux/miscdevice.h>
++#include <linux/mutex.h>
++#include <linux/spinlock.h>
++#include <linux/types.h>
++#include <linux/wait.h>
++#include <linux/workqueue.h>
++
++struct bcm4773_ssp;
++
++/* one of the character devices the vendor location daemon (lhd) uses */
++struct bcm4773_cdev {
++	struct bcm4773 *bcm;
++	struct miscdevice misc;
++	struct mutex lock;		/* protects fifo */
++	DECLARE_KFIFO_PTR(fifo, u8);	/* data for the reader */
++	wait_queue_head_t wait;
++	bool busy;
++};
++
++/* the receive side of Broadcom's transport layer (TL) */
++struct bcm4773_tl {
++	unsigned int state;
++	unsigned int rx_len;
++	unsigned int esc_len;
++	u8 last_rx_seq;
++	u8 reliable_seq;
++	u8 reliable_crc;
++	u16 reliable_len;
++	u8 msg[2048 + 14];
++	u8 esc[(2048 + 14 + 2) * 2];
++};
++
++struct bcm4773 {
++	struct device *dev;
++	struct spi_device *spi;
++
++	struct gpio_desc *host_req;	/* chip has data for us (irq) */
++	struct gpio_desc *mcu_req;	/* we want to talk */
++	struct gpio_desc *mcu_resp;	/* chip is awake */
++	struct gpio_desc *gps_en;	/* GPS_PWR_EN, driven by lhd */
++	struct regulator *vdd;		/* the hub MCU's 1.8 V */
++	bool vdd_on;
++	int irq;
++
++	struct workqueue_struct *wq;
++	struct work_struct xfer_work;
++	spinlock_t irq_lock;		/* protects irq_enabled */
++	bool irq_enabled;
++	bool stopping;
++
++	u8 *tx;				/* SPI buffers, DMA safe */
++	u8 *rx;
++
++	/* /dev/ttyBCM: the raw stream to and from the chip, for lhd */
++	struct bcm4773_cdev tty;
++	struct mutex wlock;		/* protects txfifo */
++	DECLARE_KFIFO_PTR(txfifo, u8);
++
++	/* /dev/bbd_sensor, /dev/bbd_control, /dev/bbd_patch */
++	struct bcm4773_cdev sensor;
++	struct bcm4773_cdev control;
++	struct miscdevice patch;
++	const char *patch_name;
++
++	struct bcm4773_tl tl;
++	struct bcm4773_ssp *ssp;
++
++	unsigned int resets;
++};
++
++/* core -> SSP */
++int bcm4773_ssp_init(struct bcm4773 *bcm);
++void bcm4773_ssp_exit(struct bcm4773 *bcm);
++void bcm4773_ssp_on_packet(struct bcm4773_ssp *ssp, const u8 *buf, size_t len);
++void bcm4773_ssp_on_mcu_ready(struct bcm4773_ssp *ssp, bool ready);
++void bcm4773_ssp_suspend(struct bcm4773_ssp *ssp);
++void bcm4773_ssp_resume(struct bcm4773_ssp *ssp);
++
++/* SSP -> core */
++int bcm4773_send_sensor_packet(struct bcm4773 *bcm, const void *buf, size_t len);
++void bcm4773_request_reset(struct bcm4773 *bcm);
++
++#endif

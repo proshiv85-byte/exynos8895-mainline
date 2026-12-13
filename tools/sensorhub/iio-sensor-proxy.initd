@@ -1,0 +1,12 @@
+#!/usr/bin/openrc-run
+# iio-sensor-proxy: accelerometer (screen rotation), light and proximity
+# for the desktop over D-Bus. Arch's package only ships a systemd unit.
+description="IIO sensors to D-Bus proxy"
+command=/usr/lib/iio-sensor-proxy
+command_background=yes
+pidfile=/run/iio-sensor-proxy.pid
+
+depend() {
+	need dbus
+	after shub udev
+}

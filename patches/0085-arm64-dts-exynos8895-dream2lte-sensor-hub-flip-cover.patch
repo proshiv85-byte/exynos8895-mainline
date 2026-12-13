@@ -1,0 +1,194 @@
+From 5069af95502dc2b768753525bcc851eb5f1c0cce Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Sun, 13 Dec 2026 14:45:15 +0200
+Subject: [PATCH 85/85] arm64: dts: exynos8895-dream2lte: sensor hub, flip
+ cover switch
+
+Add the BCM4773 sensor hub on USI8/spi_10 with its handshake GPIOs,
+its LDO38 supply and the shub power enable (gpa4-6), and the S8+
+values of the sensor mounting and magnetometer matrix from the vendor
+device tree.
+
+The s3c64xx SPI driver's clk_set_rate() does not reach the USI8 CMU
+divider, which the bootloader leaves at 133 MHz: the hub's MISO then
+arrives one bit late. Assign 53.3 MHz, twice the 26 MHz SPI clock as
+in the vendor kernel.
+
+The hall sensor (gpa0-1, low while a flip cover is closed) becomes an
+SW_LID switch of gpio-keys.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../boot/dts/exynos/exynos8895-dream2lte.dts  | 110 +++++++++++++++++-
+ 1 file changed, 109 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dream2lte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dream2lte.dts
+index caf70c670..bafb4fc71 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dream2lte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dream2lte.dts
+@@ -185,7 +185,7 @@ wlan_pwr: regulator-wlan {
+ 	gpio-keys {
+ 		compatible = "gpio-keys";
+ 
+-		pinctrl-0 = <&key_power &key_voldown &key_volup &key_wink>;
++		pinctrl-0 = <&key_power &key_voldown &key_volup &key_wink &hall_irq>;
+ 		pinctrl-names = "default";
+ 
+ 		power-key {
+@@ -207,6 +207,16 @@ volup-key {
+ 			gpios = <&gpa0 3 GPIO_ACTIVE_LOW>;
+ 		};
+ 
++		/* hall sensor: low while a flip cover is closed */
++		cover-switch {
++			label = "Flip cover";
++			linux,input-type = <EV_SW>;
++			linux,code = <SW_LID>;
++			gpios = <&gpa0 1 GPIO_ACTIVE_LOW>;
++			debounce-interval = <50>;
++			wakeup-source;
++		};
++
+ 		/* Typically used for Bixby. Map it as a camera button for now */
+ 		wink-key {
+ 			label = "Camera";
+@@ -773,6 +783,20 @@ front_vcm: lens@c {
+ };
+ 
+ &pinctrl_peric1 {
++	shub_mcu_req: shub-mcu-req-pins {
++		samsung,pins = "gpe6-1";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV4>;
++	};
++
++	shub_gps_en: shub-gps-en-pins {
++		samsung,pins = "gpf0-3";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
++		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV4>;
++	};
++
+ 	cam_mclk0: cam-mclk0-pins {
+ 		samsung,pins = "gpk0-0";
+ 		samsung,pin-function = <2>;
+@@ -816,6 +840,20 @@ sd2_cd: sd2-cd-pins {
+ 		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV4>;
+ 	};
+ 
++	shub_host_req: shub-host-req-pins {
++		samsung,pins = "gpa3-4";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
++		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV4>;
++	};
++
++	shub_pwr_en: shub-pwr-en-pins {
++		samsung,pins = "gpa4-6";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++		samsung,pin-val = <1>;
++	};
++
+ 	pmic_irq: pmic-irq-pins {
+ 		samsung,pins = "gpa3-6";
+ 		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+@@ -828,6 +866,12 @@ usbpd_irq: usbpd-irq-pins {
+ 		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+ 	};
+ 
++	hall_irq: hall-irq-pins {
++		samsung,pins = "gpa0-1";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
++	};
++
+ 	key_power: key-power-pins {
+ 		samsung,pins = "gpa2-4";
+ 		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+@@ -878,6 +922,57 @@ bluetooth {
+ 	};
+ };
+ 
++&spi_10 {
++	cs-gpios = <&gpe2 6 GPIO_ACTIVE_LOW>;
++	pinctrl-0 = <&spi10_bus &spi10_cs>;
++	/*
++	 * The SPI driver's rate requests do not reach the CMU divider, which
++	 * the bootloader leaves at 133 MHz: far too fast, the hub's MISO then
++	 * arrives a bit late. 533 / 10 MHz, as the vendor's 2 x 26 MHz.
++	 */
++	assigned-clocks = <&cmu_top CLK_DOUT_CMU_PERIC1_USI08>;
++	assigned-clock-rates = <53300000>;
++
++	status = "okay";
++
++	/* BCM4773: GNSS and the sensor hub (accel, gyro, mag, baro, light, prox) */
++	sensorhub@0 {
++		compatible = "brcm,bcm4773-sensorhub";
++		reg = <0>;
++		spi-max-frequency = <26000000>;
++		spi-cpol;
++		spi-cpha;
++
++		host-req-gpios = <&gpa3 4 GPIO_ACTIVE_HIGH>;
++		mcu-req-gpios = <&gpe6 1 GPIO_ACTIVE_HIGH>;
++		mcu-resp-gpios = <&gpi1 5 GPIO_ACTIVE_HIGH>;
++		gps-enable-gpios = <&gpf0 3 GPIO_ACTIVE_HIGH>;
++		vdd-supply = <&shub_vdd>;
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&shub_host_req &shub_pwr_en &shub_mcu_req
++			     &shub_mcu_resp &shub_gps_en>;
++
++		firmware-name = "bcm4773-sensorhub-dream.patch";
++		samsung,accel-position = <5>;
++		samsung,mag-position = <6>;
++		samsung,glass-type = <0>;
++		samsung,mag-matrix = /bits/ 8 <0x7c 0x54 0xdb 0xfc 0x93 0x4b 0x00
++			0x58 0xd5 0x37 0x2c 0x45 0x63 0x2b 0xff 0xc3 0x00 0xc2
++			0x4e 0xfc 0xbf 0xfe 0x30 0x23 0x08 0x1a 0x97>;
++
++		controller-data {
++			samsung,spi-feedback-delay = <0>;
++		};
++	};
++};
++
++&usi8 {
++	samsung,mode = <USI_MODE_SPI>;
++
++	status = "okay";
++};
++
+ &spi_3 {
+ 	cs-gpios = <&gpd1 6 GPIO_ACTIVE_LOW>;
+ 	pinctrl-0 = <&spi3_bus &spi3_cs>;
+@@ -1084,6 +1179,12 @@ tsp_avdd: LDO35 {
+ 				regulator-min-microvolt = <3300000>;
+ 				regulator-max-microvolt = <3300000>;
+ 			};
++
++			shub_vdd: LDO38 {
++				regulator-name = "vdd_mcu_1p8";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++			};
+ 		};
+ 	};
+ 
+@@ -1150,6 +1251,13 @@ reboot-mode-inform2 {
+ };
+ 
+ &pinctrl_fsys0 {
++	shub_mcu_resp: shub-mcu-resp-pins {
++		samsung,pins = "gpi1-5";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
++		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV4>;
++	};
++
+ 	usb_orientation: usb-orientation-pins {
+ 		samsung,pins = "gpi1-7";
+ 		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
