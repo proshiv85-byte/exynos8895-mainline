@@ -13,6 +13,11 @@ The kernel is current mainline (7.3 and the start of the 7.4 merge window, the
 commit in [`patches/BASE`](patches/BASE)) plus the patches in [`patches/`](patches/).
 It boots the ARMtix root filesystem from the internal UFS (the USERDATA partition, `sda27` on most units, `sda28` on some).
 
+The same boot image also carries device trees for the **Galaxy S8 (SM-G950F,
+"dreamlte")** and the **Note 8 (SM-N950F, "greatlte")**; the shim picks the
+one for the phone it boots on. Those two are **untested** (I only have an
+S8+), see [Other phones](#other-phones-s8-note-8).
+
 ## Status
 
 | Hardware | State |
@@ -45,8 +50,10 @@ It boots the ARMtix root filesystem from the internal UFS (the USERDATA partitio
 
 ## What's in the patches
 
-- `exynos8895-dream2lte.dts` (based on the upstream Galaxy S8 one), with the
-  firmware's secure memory carve-outs reserved
+- `exynos8895-dream-common.dtsi` (based on the upstream Galaxy S8 one) with
+  what the three phones share, the firmware's secure memory carve-outs
+  reserved, and `exynos8895-dream2lte.dts` (S8+), `exynos8895-dreamlte.dts`
+  (S8), `exynos8895-greatlte.dts` (Note 8) on top
 - UFS: Exynos8895 host and PHY support for `ufs-exynos` / `phy-samsung-ufs`
   (+ a `get_upmcrs` hook in the UFS core: this host reports power mode
   results in its UniPro block)
@@ -166,29 +173,40 @@ submissions.
 
 ## Booting
 
-S-Boot loads the boot.img kernel at `0x80080000` and only accepts boot images
-with a Samsung DTBH. A mainline Image must sit on a 2 MiB boundary, so the
-boot image carries a tiny shim ([`shim/shim.S`](shim/shim.S)) that
+S-Boot loads the boot.img kernel into RAM (at `0x800c0000` on the S8+) and
+only accepts boot images with a Samsung DTBH. A mainline Image must sit on a
+2 MiB boundary, so the boot image carries a tiny shim
+([`shim/shim.S`](shim/shim.S), [`shim/boot.c`](shim/boot.c)) with the Image
+and one DTB per phone. It
 
 1. enables the display controller's trigger so the framebuffer keeps refreshing,
-2. copies the DTB and the Image to aligned addresses and jumps to the kernel,
+2. copies the DTBs and the Image to aligned addresses,
 3. with `DEV_RECOVERY=1`, presets the Samsung reboot reason to "recovery" so a
    crash or reset of the new kernel lands in TWRP instead of boot looping,
-4. copies S-Boot's boot mode (`androidboot.mode=` in the bootargs of the DTB
-   S-Boot passes) into `/chosen/dream2lte,sboot-mode` of our DTB, or `none`,
-5. hands a real boot.img ramdisk over to the kernel: S-Boot loads it to
-   `0x89000000` and puts its bounds into the DTB it passes; the shim copies
-   them into `/chosen/linux,initrd-start/-end` of ours
-   ([`shim/initrd.c`](shim/initrd.c)). The zero-filled dummy ramdisk of our
-   own boot images is left alone,
+4. picks the DTB by the model in S-Boot's version string
+   (`androidboot.bootloader=G955F...` in the bootargs of the DTB S-Boot
+   passes: G955 S8+, G950 S8, N950 Note 8; the S8+ one if there is none),
+5. fills in from S-Boot's DTB: the RAM banks (4 or 6 GB), the boot mode
+   (`androidboot.mode=`, into `/chosen/dream2lte,sboot-mode`, or `none`), and
+   a real boot.img ramdisk (S-Boot loads it to `0x89000000`; the zero-filled
+   dummy ramdisk of our own boot images is left alone),
 6. with `LZ4=1`, carries the Image LZ4-compressed (legacy format, `lz4 -l`)
    and unpacks it ([`shim/lz4.c`](shim/lz4.c)), for kernels that don't fit
    the 40 MiB BOOT partition uncompressed (postmarketOS). This runs with the
-   MMU and caches off, so it adds about 15 s to the boot.
+   MMU and caches off, so it adds about 15 s to the boot,
+7. jumps to the kernel.
 
-[`shim/shim.lds`](shim/shim.lds) keeps all shim code and data below the
-payload, which the Image is copied or unpacked over; without it, lld puts
-`.rodata` after the payload.
+The shim does not run at the address it is linked for, so it must stay
+position independent: PC-relative addressing only, and the DTB table holds
+offsets (absolute pointers there pointed at stale RAM and made the kernel
+hang). [`shim/shim.lds`](shim/shim.lds) keeps all shim code and data below
+the payload, which the Image is copied or unpacked over; without it, lld
+puts `.rodata` after the payload.
+
+S-Boot picks the DTBH entry of the boot image by board revision only (the
+other fields are the same on all three phones), so
+[`tools/mkbootimg.py`](tools/mkbootimg.py) rewrites the DTBH to one entry for
+revisions 0–255, which every S8, S8+ and Note 8 accepts.
 
 Otherwise the DTB passed by S-Boot is ignored, the kernel command line is
 built in. A small initramfs mounts the USERDATA partition (found by its GPT name) and switches to `/sbin/init`.
@@ -202,6 +220,29 @@ a short press of the power key shows it again, holding the power key for
 1.5 s boots the system, and unplugging the charger powers the phone off. The
 kernel's charger driver charges meanwhile (QC 2.0 included).
 
+## Other phones (S8, Note 8)
+
+The Galaxy S8 and the Note 8 have the same SoC, PMICs and most of the
+peripherals of the S8+, so the boot image and the kernel are the same; only
+the device tree differs (`exynos8895-dreamlte.dts`, `exynos8895-greatlte.dts`,
+written from the vendor device trees). **Neither has been tried on a real
+phone.** What differs:
+
+- S8: smaller panel and battery (3000 mAh), its own magnetometer calibration
+  and accelerometer mounting. The touchscreen is a Samsung S6SY761 on some
+  units and an STM FTS on others: both are described, the absent one fails
+  to probe.
+- Note 8: 6 GB of RAM (S-Boot's banks are passed on), other secure memory
+  carve-outs, an S6SY661 touchscreen, 3300 mAh battery, its own sensor hub
+  patch (`bcm4773-sensorhub-great.patch`, see
+  [`tools/sensorhub`](tools/sensorhub)). No S Pen driver yet, and the rear
+  cameras (dual, with another OIS controller) are left off.
+
+The ARMtix zip copies the firmware from the phone's own VENDOR partition at
+install, but by the S8+ file names (e.g. WiFi's `nvram.txt_r02j_b0`), which
+may differ on the others. Feedback from S8 and Note 8 owners is welcome;
+keep TWRP and a backup of BOOT at hand.
+
 ## Building
 
 Needs an `aarch64-linux-gnu-` cross toolchain, `dtc`, python3 and a static
@@ -214,6 +255,9 @@ tools/extract-dtbh.py your-current-boot.img backup/dt-4.4.img
 DEV_RECOVERY=0 make -C shim
 tools/mkbootimg.py --kernel shim/shim.bin --dt backup/dt-4.4.img -o out/boot-mainline.img
 ```
+
+`make -C shim DTB=/path/to/x.dtb` builds a shim with that one DTB for every
+phone.
 
 Install `out/modules/lib/modules/<version>` to `/usr/lib/modules/` on the phone.
 

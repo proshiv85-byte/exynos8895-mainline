@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the mainline kernel, DTB and modules for dream2lte into ./build and
+# Build the mainline kernel, the S8/S8+/Note 8 DTBs and modules into ./build and
 # ./out/modules.
 #
 #   BUSYBOX=/path/to/static/aarch64/busybox ./build.sh
@@ -64,7 +64,8 @@ if [ ! -f build/.config ] || [ "$(cat build/.frags 2>/dev/null)" != "$FRAGS" ] |
 	echo "$FRAGS" > build/.frags
 fi
 
-$M Image modules exynos/exynos8895-dream2lte.dtb
+$M Image modules exynos/exynos8895-dream2lte.dtb exynos/exynos8895-dreamlte.dtb \
+	exynos/exynos8895-greatlte.dtb
 rm -rf out/modules
 $M INSTALL_MOD_PATH=$TOP/out/modules INSTALL_MOD_STRIP=1 modules_install >/dev/null
 ls -l build/arch/arm64/boot/Image

@@ -12,6 +12,8 @@
 /tools/gpioget
 /shim/shim.elf
 /shim/shim.bin
-/shim/shim.dtb
+/shim/shim-*.dtb
+/shim/dtbs.inc
+/shim/dtbs.list
 /shim/Image.lz4
 /tools/sensorhub/out/

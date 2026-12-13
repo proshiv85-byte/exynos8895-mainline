@@ -1,0 +1,260 @@
+From c4ffef8f4bf36a21be4aa11cfdce0b724c2478d7 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Sun, 13 Dec 2026 16:21:34 +0200
+Subject: [PATCH 87/89] arm64: dts: exynos8895-dreamlte: build on the common
+ S8/Note 8 dtsi
+
+Describe the Galaxy S8 with everything that works on the S8+: include
+exynos8895-dream-common.dtsi and add the S8's own parts, taken from the
+vendor device tree (exynos8895-dreamlte_eur_open_10):
+
+- the touchscreen, a Samsung S6SY761 on some units and an STM FTS on
+  others (both are described; the absent one fails to probe),
+- the 3000 mAh battery, 2.15 A charge current, 64 x 133 mm panel,
+- the sensor hub's accelerometer mounting and magnetometer calibration;
+  no hub power-enable pin and no OIS reset line on the S8.
+
+Untested: no S8 at hand.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../boot/dts/exynos/exynos8895-dreamlte.dts   | 196 ++++--------------
+ 1 file changed, 37 insertions(+), 159 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index da02b557a..c47e4b4df 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -3,195 +3,73 @@
+  * Samsung Galaxy S8 (dreamlte/SM-G950F) device tree source
+  *
+  * Copyright (c) 2024, Ivaylo Ivanov <ivo.ivanov.ivanov1@gmail.com>
++ *
++ * Untested: the differences to the S8+ come from the vendor device tree
++ * (exynos8895-dreamlte_eur_open_10).
+  */
+ 
+ /dts-v1/;
+-#include "exynos8895.dtsi"
+-#include <dt-bindings/gpio/gpio.h>
+-#include <dt-bindings/input/input.h>
+-#include <dt-bindings/interrupt-controller/irq.h>
+-#include <dt-bindings/soc/samsung,exynos-usi.h>
++#include "exynos8895-dream-common.dtsi"
+ 
+ / {
+ 	model = "Samsung Galaxy S8 (SM-G950F)";
+ 	compatible = "samsung,dreamlte", "samsung,exynos8895";
+-	chassis-type = "handset";
+-
+-	aliases {
+-		mmc0 = &mmc;
+-	};
+-
+-	chosen {
+-		#address-cells = <2>;
+-		#size-cells = <1>;
+-		ranges;
+-
+-		framebuffer: framebuffer@cc000000 {
+-			compatible = "simple-framebuffer";
+-			reg = <0 0xcc000000 (1440 * 2960 * 4)>;
+-			width = <1440>;
+-			height = <2960>;
+-			stride = <(1440 * 4)>;
+-			format = "a8r8g8b8";
+-		};
+-	};
+-
+-	memory@80000000 {
+-		device_type = "memory";
+-		reg = <0x0 0x80000000 0x3c800000>,
+-		      <0x0 0xc0000000 0x40000000>,
+-		      <0x8 0x80000000 0x80000000>;
+-	};
+-
+-	reserved-memory {
+-		#address-cells = <2>;
+-		#size-cells = <1>;
+-		ranges;
+-
+-		ramoops@92000000 {
+-			compatible = "ramoops";
+-			reg = <0 0x92000000 0x8000>;
+-			record-size = <0x4000>;
+-			console-size = <0x4000>;
+-		};
+-
+-		cont_splash_mem: framebuffer@cc000000 {
+-			reg = <0 0xcc000000 (1440 * 2960 * 4)>;
+-			no-map;
+-		};
+-	};
+-
+-	gpio-keys {
+-		compatible = "gpio-keys";
+-
+-		pinctrl-0 = <&key_power &key_voldown &key_volup &key_wink>;
+-		pinctrl-names = "default";
+-
+-		power-key {
+-			label = "Power";
+-			linux,code = <KEY_POWER>;
+-			gpios = <&gpa2 4 GPIO_ACTIVE_LOW>;
+-			wakeup-source;
+-		};
+-
+-		voldown-key {
+-			label = "Volume Down";
+-			linux,code = <KEY_VOLUMEDOWN>;
+-			gpios = <&gpa0 4 GPIO_ACTIVE_LOW>;
+-		};
+-
+-		volup-key {
+-			label = "Volume Up";
+-			linux,code = <KEY_VOLUMEUP>;
+-			gpios = <&gpa0 3 GPIO_ACTIVE_LOW>;
+-		};
++};
+ 
+-		/* Typically used for Bixby. Map it as a camera button for now */
+-		wink-key {
+-			label = "Camera";
+-			linux,code = <KEY_CAMERA>;
+-			gpios = <&gpa0 6 GPIO_ACTIVE_LOW>;
+-			wakeup-source;
+-		};
+-	};
++&battery {
++	charge-full-design-microamp-hours = <3000000>;
++	constant-charge-current-max-microamp = <2150000>;
++};
+ 
+-	/* TODO: Remove once PMIC is implemented  */
+-	reg_placeholder: regulator-0 {
+-		compatible = "regulator-fixed";
+-		regulator-name = "reg-placeholder";
+-	};
++&decon {
++	width-mm = <64>;
++	height-mm = <133>;
+ };
+ 
++/*
++ * S8s come with either touch controller (the vendor kernel tells them
++ * apart by gpe6-5): the one that is missing fails to probe.
++ */
+ &hsi2c_23 {
+-	status = "okay";
+-
+ 	touchscreen@48 {
+ 		compatible = "samsung,s6sy761";
+ 		reg = <0x48>;
+ 
+-		/* TODO: Update once PMIC is implemented */
+-		avdd-supply = <&reg_placeholder>;
+-		vdd-supply = <&reg_placeholder>;
+-
+ 		interrupt-parent = <&gpa1>;
+ 		interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
+ 
+ 		pinctrl-0 = <&ts_int>;
+ 		pinctrl-names = "default";
+-	};
+-};
+-
+-&oscclk {
+-	clock-frequency = <26000000>;
+-};
+-
+-&mmc {
+-	pinctrl-0 = <&sd2_clk &sd2_cmd &sd2_bus1 &sd2_bus4 &sd2_cd>;
+-	pinctrl-names = "default";
+-
+-	bus-width = <4>;
+-	card-detect-delay = <200>;
+-	cd-gpios = <&gpa1 5 GPIO_ACTIVE_LOW>;
+-	clock-frequency = <800000000>;
+-	disable-wp;
+-	sd-uhs-sdr50;
+-	sd-uhs-sdr104;
+-
+-	/* TODO: Add regulators once PMIC is implemented */
+ 
+-	samsung,dw-mshc-ciu-div = <3>;
+-	samsung,dw-mshc-ddr-timing = <1 2>;
+-	samsung,dw-mshc-sdr-timing = <0 3>;
+-
+-	status = "okay";
+-};
+-
+-&pinctrl_alive {
+-	key_power: key-power-pins {
+-		samsung,pins = "gpa2-4";
+-		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+-		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+-		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
++		avdd-supply = <&tsp_avdd>;
++		vdd-supply = <&tsp_io>;
+ 	};
+ 
+-	key_voldown: key-voldown-pins {
+-		samsung,pins = "gpa0-4";
+-		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+-		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+-		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+-	};
++	touchscreen@49 {
++		compatible = "st,stmfts";
++		reg = <0x49>;
+ 
+-	key_volup: key-volup-pins {
+-		samsung,pins = "gpa0-3";
+-		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+-		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+-		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+-	};
++		interrupt-parent = <&gpa1>;
++		interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
+ 
+-	key_wink: key-wink-pins {
+-		samsung,pins = "gpa0-6";
+-		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+-		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+-		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+-	};
++		pinctrl-0 = <&ts_int>;
++		pinctrl-names = "default";
+ 
+-	sd2_cd: sd2-cd-pins {
+-		samsung,pins = "gpa1-5";
+-		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+-		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+-		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV4>;
+-	};
++		touchscreen-size-x = <1440>;
++		touchscreen-size-y = <2960>;
+ 
+-	ts_int: ts-int-pins {
+-		samsung,pins = "gpa1-0";
+-		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+-		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+-		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
++		avdd-supply = <&tsp_avdd>;
++		vdd-supply = <&tsp_io>;
+ 	};
+ };
+ 
+-&usi9 {
+-	samsung,mode = <USI_MODE_I2C0_1>;
++&shub {
++	pinctrl-0 = <&shub_host_req &shub_pwr_en &shub_mcu_req
++		     &shub_mcu_resp &shub_gps_en>;
+ 
+-	status = "okay";
++	firmware-name = "bcm4773-sensorhub-dream.patch";
++	samsung,accel-position = <0>;
++	samsung,mag-matrix = /bits/ 8 <0x14 0x53 0x2d 0x20 0x31 0xb7 0x00
++		0xaa 0xd3 0x37 0x29 0x1a 0xd0 0x7e 0xff 0xd1 0x00 0x55
++		0x2d 0x9a 0xbe 0xfd 0x51 0x4e 0x09 0x80 0xb3>;
+ };

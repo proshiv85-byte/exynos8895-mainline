@@ -1,0 +1,26 @@
+From 5ddcf2239c2bb6de522d6fbb7814fbfe932f83c7 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Sun, 13 Dec 2026 16:21:34 +0200
+Subject: [PATCH 88/89] dt-bindings: arm: samsung: add the Galaxy Note 8
+ (greatlte)
+
+Add the compatible for the Samsung Galaxy Note 8 (SM-N950F), an
+Exynos8895 phone like the Galaxy S8 and S8+.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../devicetree/bindings/arm/samsung/samsung-boards.yaml          | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/arm/samsung/samsung-boards.yaml b/Documentation/devicetree/bindings/arm/samsung/samsung-boards.yaml
+index 9ce195e52..df02dd4c5 100644
+--- a/Documentation/devicetree/bindings/arm/samsung/samsung-boards.yaml
++++ b/Documentation/devicetree/bindings/arm/samsung/samsung-boards.yaml
+@@ -246,6 +246,7 @@ properties:
+           - enum:
+               - samsung,dream2lte               # Samsung Galaxy S8+ (SM-G955F)
+               - samsung,dreamlte                # Samsung Galaxy S8 (SM-G950F)
++              - samsung,greatlte                # Samsung Galaxy Note 8 (SM-N950F)
+           - const: samsung,exynos8895
+ 
+       - description: Exynos9810 based boards

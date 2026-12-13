@@ -37,6 +37,12 @@ already works.
 | 16 | **Modem**: ~~boot, LTE data~~, SMS, calls | Phone functions. | L–XL | **CP boots, LTE data on `rmnet0` works** ([notes](notes/modem.md)), AT commands work. Next: an own CP loader instead of Samsung's `cbd`, RFS file serving, ModemManager (AT tty) or a small RIL for SMS/calls, CP↔ABOX audio for voice. |
 | 17 | **Cameras**: ~~front~~, ~~rear~~; fingerprint, iris | Photos, video calls. | XL | **Front camera works** (S5K3H1 raw through CSIS1 + DMA, libcamera software ISP; [notes](notes/camera.md)). **Rear camera works** (S5K2L2 through the 73C3 companion, 2016x1512 at 30 fps); contrast autofocus for both (libcamera patch), rear OIS started with the stream. Full resolution 4032x3024. Next: image quality (colour, exposure) vs the vendor ISP, verifying OIS, front EEPROM calibration. Fingerprint and iris are secure-world only. |
 
+## Other phones
+
+| # | Item | Why it matters | Effort | Notes |
+|---|---|---|---|---|
+| 18 | **S8 and Note 8**: ~~one boot image~~, testing | The same kernel for the whole S8 series. | M | **One boot image for all three**: DTs for the S8 (`dreamlte`) and Note 8 (`greatlte`), the shim picks one by S-Boot's version string and passes S-Boot's RAM banks, the DTBH accepts every board revision. **Untested on the S8 and Note 8** (no such phone here). Next: reports from owners; the Note 8's S Pen (Wacom W90xx on I2C) and rear dual camera; the zip's firmware copy by each phone's file names. |
+
 ## Known glitches
 
 - **"CPU1 failed to come online"**: seen once in about 16 boots; not reproduced since.
