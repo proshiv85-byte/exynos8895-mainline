@@ -211,6 +211,15 @@ simple pipeline with the software ISP turns them into normal cameras (`cam`,
   CSIS driver). Generic colour correction matrices in the tuning files (no
   colour chart yet: rows sum to 1). Fourth patch: highlights fade to
   white instead of clipping per channel (no green halo around lights).
+  Fifth patch: **steady exposure**: the AGC works on the total exposure
+  (time x analogue x digital gain) with a continuous top-10 % highlight
+  limit, a dead band, partial steps and a one-period hold-off after each
+  change, so it no longer swings and a lamp doesn't darken the room;
+  autofocus climbs from the current lens position instead of sweeping.
+  Sixth patch: **white balance without clipped pixels**: clipped pixels
+  read as neutral and pulled the grey-world gains to 1 (green pictures
+  under pink light); AWB now sums only unclipped pixels and keeps the R/B
+  gains >= 1.
   No noise reduction or lens shading
   correction yet. Loading the rear module's calibration into the companion
   did not fix colour or shading.
@@ -229,70 +238,23 @@ simple pipeline with the software ISP turns them into normal cameras (`cam`,
 
 ## Next
 
-- **Rear image regression with patch 0003 (open, 2026-12-09)**: front looks
-  good, rear got worse in exposure and colour. User's test: RGB PC fans
-  glowing ~#c99999 show as white blobs with a green halo. Suspects, in
-  order:
-  1. AGC overshoot/pumping: the companion adds latency, so the rear's real
-     control delay is probably >2 frames (camera_sensor_properties says 2),
-     and the new big steps (0.5 gain, 2x/0.5x per update, stats every 2nd
-     frame) oscillate. Measure the delay (step exposure, watch frame mean),
-     set s5k2l2 exposure/gain/vblank delays to match, or use smaller steps
-     per sensor (tuning file option).
-  2. Highlight handling in the shader: AWB gains clamp each channel at 1,
-     then the CCM mixes clipped channels -> clipped light sources go white
-     and their edges get colour fringes (green: G is unclamped longest).
-     Fix: desaturate towards white as any channel nears clipping, or clamp
-     after the CCM only.
-  3. Mean-based AGC (MSV target 2.5) overexposes scenes with bright
-     sources; the vendor ISP protects highlights. Add a highlight limit
-     (e.g. top 1-2 % of the histogram below saturation).
-  4. The rear's colour matrix is the generic one, shared with the front;
-     the companion may already apply its own colour processing/gains.
-  Compare with `LIBCAMERA_NO_DPC=1` and with patch 0003 reverted to see
-  which part regressed.
-  Update: a capture of the PC (`/tmp/pc.ppm` era) showed 66 ms, 16x, 1.5x
-  digital gain with the fans clipped: suspect 3 confirmed as the main
-  cause (0003 raised the exposure ceiling). Highlight protection added to
-  the AGC (>1 % near clipping: no brightening, >4 %: darken) but NOT yet
-  verified: the next capture was black (phone moved). User then confirmed
-  "much better", but the green fringe around bright lights remains: next is
-  suspect 2 (shader: AWB gains clamp each channel at 1, then the CCM mixes
-  clipped channels; desaturate towards white near clipping or clamp after
-  the CCM only).
-  Fixed 2026-12-10 with patch 0004 (highlight desaturation in the GPU
-  debayer shaders: fade to white once a channel passes 0.85 after the
-  gains); user confirmed the halo is gone. Still poor (user): autofocus
-  and how fast/well exposure adapts to light.
-  Patch 0005 (2026-12-10): AGC on total exposure with a continuous
-  top-10 % highlight limit, dead band, partial steps and a one-period
-  hold-off after each change (no more swinging, the room no longer goes
-  dark around a lamp); AF hill-climbs from the current lens position
-  (user: "MUCH better"). Open: in the dark, grey-world AWB gave R/B
-  gains < 1 under the pink PC fans -> whole picture green and clipped
-  lights green (the halo comes back when exposure/AWB go wrong).
-  Patch 0006 (2026-12-10): AWB sums only unclipped pixels (clipped ones
-  read neutral and pulled the gains to 1) and R/B gains >= 1. Same PC
-  scene, lights off: gains 0.92/0.92 -> 1.51/1.13, fans pinkish white,
-  no green ring; the darkest shadows still lean slightly green (22,28,26).
-
-- **Exposure still not right (open, user 2026-12-10, "still bad")**.
-  No swinging since 0005, but the user is not happy with the result.
-  Ideas for next time:
-  - Get specifics first: too dark / too bright / slow, which scenes.
-    Capture frames + `IPASoftExposure:DEBUG` (`cam -c 1 ... --file`;
-    ignore the bogus `...-065511.ppm` file cam writes at the end).
-  - The target is the MSV of a 5-bin histogram of *linear* Y (optimum
-    2.5): it has no notion of the gamma/contrast applied later; a
-    mid-grey target in linear light (~0.18 after black level) is the
-    usual choice (RPi: weighted mean Y target ~0.16 + quantile limits).
-  - The top-10 % highlight limit (0.9 of range) may darken scenes with
-    big bright areas too much; RPi's "normal" mode only has a lower
-    bound (top 2 % >= 0.5) and lets lights clip.
-  - Centre-weighted metering (the vendor ISP meters the centre).
-  - Measure the rear's real control delay (step exposure, watch the
-    frame mean) instead of the hold-off guess.
-
+- Exposure: stable since the fifth patch, but still not as good as the
+  vendor ISP. Ideas:
+  - the target is the MSV of a 5-bin histogram of *linear* Y (optimum
+    2.5), blind to the gamma/contrast applied later; a mid-grey target in
+    linear light (~0.18 after black level) is the usual choice (RPi:
+    weighted mean Y ~0.16 plus quantile limits)
+  - the top-10 % highlight limit (0.9 of range) may darken scenes with big
+    bright areas too much; RPi's "normal" mode only has a lower bound (top
+    2 % >= 0.5) and lets lights clip
+  - centre-weighted metering, as the vendor ISP does
+  - measure the rear's real control delay (step the exposure, watch the
+    frame mean) instead of the hold-off; the companion adds latency
+  - for debugging: `IPASoftExposure:DEBUG` with `cam -c 1 ... --file`
+    (ignore the bogus `...-065511.ppm` file cam writes at the end)
+- Colour: generic colour matrices (no colour chart yet), shared by both
+  sensors; the darkest shadows lean slightly green. No noise reduction or
+  lens shading correction.
 - Rear camera: verifying OIS on a moving phone, the companion's AF/WDR
   features; front camera EEPROM calibration
 - Power: the PHY and CSIS are only on while streaming, but the CAM power
