@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Flashlight
+Comment=Switch the rear flash on or off
+Exec=armtix-flashlight
+Icon=flashlight-on
+Categories=Utility;
+Terminal=false

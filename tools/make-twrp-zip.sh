@@ -75,7 +75,11 @@ echo ">> modules + mainline files"
 M=$STAGE/mainline-root
 mkdir -p "$M/usr/lib" "$M/etc/udev/rules.d"
 cp -a out/modules/lib/modules "$M/usr/lib/"
-cp rootfs/60-by-name.rules rootfs/70-dma-heap.rules "$M/etc/udev/rules.d/"
+cp rootfs/60-by-name.rules rootfs/70-dma-heap.rules rootfs/90-flashlight.rules \
+	"$M/etc/udev/rules.d/"
+mkdir -p "$M/usr/local/bin" "$M/usr/share/applications"
+cp rootfs/armtix-flashlight "$M/usr/local/bin/"
+cp rootfs/armtix-flashlight.desktop "$M/usr/share/applications/"
 mkdir -p "$M/etc/pulse/daemon.conf.d"
 cat > "$M/etc/pulse/daemon.conf.d/50-mainline.conf" <<'EOF'
 # Stay running: PulseAudio exits after 20 s idle and the next client (a

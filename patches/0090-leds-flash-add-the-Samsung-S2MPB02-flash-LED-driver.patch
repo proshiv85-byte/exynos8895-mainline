@@ -1,0 +1,385 @@
+From 3f9638b4d85bc28af0ec1a2e36d206b9dbad7485 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Sun, 13 Dec 2026 16:50:18 +0200
+Subject: [PATCH 90/91] leds: flash: add the Samsung S2MPB02 flash LED driver
+
+The S2MPB02 camera PMIC of the Galaxy S8, S8+ and Note 8 drives the rear
+flash LED: torch mode (20-300 mA, here up to the vendor's 240 mA) and
+flash mode (150-1550 mA, ended by the chip after up to 1 s). Register it
+as a flash LED class device, started over I2C; the FLASH/TORCH pins
+stay low.
+
+The chip's second LED channel drives the iris scanner's IR LED. Out of
+reset it lights up together with the torch (a faint red glow next to the
+notification LED), so set it up the way the vendor kernel does.
+
+The LED is a child node of the PMIC: the regulator driver populates it
+and the LED driver uses the PMIC's regmap. Registers from the Samsung
+vendor kernel.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/leds/flash/Kconfig            |  10 +
+ drivers/leds/flash/Makefile           |   1 +
+ drivers/leds/flash/leds-s2mpb02.c     | 286 ++++++++++++++++++++++++++
+ drivers/regulator/s2mpb02-regulator.c |   7 +-
+ 4 files changed, 302 insertions(+), 2 deletions(-)
+ create mode 100644 drivers/leds/flash/leds-s2mpb02.c
+
+diff --git a/drivers/leds/flash/Kconfig b/drivers/leds/flash/Kconfig
+index 9b6dd3f1f..9ca061ff1 100644
+--- a/drivers/leds/flash/Kconfig
++++ b/drivers/leds/flash/Kconfig
+@@ -114,6 +114,16 @@ config LEDS_RT8515
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called leds-rt8515.
+ 
++config LEDS_S2MPB02
++	tristate "LED support for the Samsung S2MPB02 camera PMIC"
++	depends on LEDS_CLASS_FLASH && OF
++	depends on REGULATOR_S2MPB02 || COMPILE_TEST
++	help
++	  This option enables support for the flash LED driver of the
++	  Samsung S2MPB02 camera PMIC, the rear flash of the Galaxy S8, S8+
++	  and Note 8: torch mode through the LED class brightness, flash
++	  mode through the flash LED class.
++
+ config LEDS_S2M_FLASH
+ 	tristate "Samsung S2M series PMICs flash/torch LED support"
+ 	depends on LEDS_CLASS
+diff --git a/drivers/leds/flash/Makefile b/drivers/leds/flash/Makefile
+index 44e6c1b4b..196a4e404 100644
+--- a/drivers/leds/flash/Makefile
++++ b/drivers/leds/flash/Makefile
+@@ -11,6 +11,7 @@ obj-$(CONFIG_LEDS_QCOM_FLASH)	+= leds-qcom-flash.o
+ obj-$(CONFIG_LEDS_RT4505)	+= leds-rt4505.o
+ obj-$(CONFIG_LEDS_RT8515)	+= leds-rt8515.o
+ obj-$(CONFIG_LEDS_S2M_FLASH)	+= leds-s2m-flash.o
++obj-$(CONFIG_LEDS_S2MPB02)	+= leds-s2mpb02.o
+ obj-$(CONFIG_LEDS_SGM3140)	+= leds-sgm3140.o
+ obj-$(CONFIG_LEDS_SY7802)	+= leds-sy7802.o
+ obj-$(CONFIG_LEDS_TPS6131X)	+= leds-tps6131x.o
+diff --git a/drivers/leds/flash/leds-s2mpb02.c b/drivers/leds/flash/leds-s2mpb02.c
+new file mode 100644
+index 000000000..5d82ecaf2
+--- /dev/null
++++ b/drivers/leds/flash/leds-s2mpb02.c
+@@ -0,0 +1,286 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Samsung S2MPB02 camera PMIC: flash LED
++ *
++ * The S2MPB02 drives one flash LED (the rear flash of the Galaxy S8, S8+
++ * and Note 8) in torch mode (20-300 mA) or flash mode (150-1550 mA, ended
++ * by the chip after a timeout). Either mode can be started over I2C or by
++ * the FLASH/TORCH pins; this driver uses I2C and leaves the pins low.
++ *
++ * A second channel drives the iris scanner's IR LED (front, next to the
++ * notification LED). Out of reset it lights up with the torch, so it is
++ * set up as the vendor kernel does and otherwise left alone.
++ *
++ * Registers from the Samsung vendor kernel (leds-s2mpb02.c). The LED is a
++ * child node of the PMIC, which shares its regmap.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/jiffies.h>
++#include <linux/led-class-flash.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++
++#define S2MPB02_REG_FLED_CTRL1		0x12
++#define S2MPB02_FLED_MODE		GENMASK(7, 6)
++#define S2MPB02_FLED_MODE_PINS		0	/* off, or by the pins */
++#define S2MPB02_FLED_MODE_FLASH		2
++#define S2MPB02_FLED_MODE_TORCH		3
++#define S2MPB02_FLED_LV_EN		BIT(3)
++#define S2MPB02_REG_FLED_CTRL2		0x13
++/* the vendor's IR LED setup: remote mode off, power LED mode, pin polarity */
++#define S2MPB02_FLED_CTRL2_IRLED	0x38
++#define S2MPB02_REG_FLED_CUR1		0x14
++#define S2MPB02_FLED_FLASH_CUR		GENMASK(7, 4)
++#define S2MPB02_FLED_TORCH_CUR		GENMASK(3, 0)
++#define S2MPB02_REG_FLED_TIME1		0x15
++#define S2MPB02_FLED_FLASH_TIME		GENMASK(7, 4)
++
++/* current = min + step * (n - 1), n = 1..15; timeout = step * (n + 1) */
++#define S2MPB02_TORCH_MIN_UA		20000
++#define S2MPB02_TORCH_STEP_UA		20000
++#define S2MPB02_FLASH_MIN_UA		150000
++#define S2MPB02_FLASH_STEP_UA		100000
++#define S2MPB02_FLASH_MAX_UA		1550000
++#define S2MPB02_TIMEOUT_STEP_US		62500
++#define S2MPB02_TIMEOUT_MAX_US		1000000
++#define S2MPB02_CUR_MAX			15
++
++/* the vendor's limits for the phones' LED */
++#define S2MPB02_TORCH_DEF_MAX_UA	240000
++#define S2MPB02_FLASH_DEF_MAX_UA	1250000
++#define S2MPB02_TIMEOUT_DEF_MAX_US	500000
++
++struct s2mpb02_led {
++	struct led_classdev_flash fled;
++	struct regmap *regmap;
++	struct mutex lock;		/* mode changes */
++	unsigned long strobe_end;	/* jiffies: the chip's timeout */
++};
++
++static struct s2mpb02_led *to_s2mpb02_led(struct led_classdev_flash *fled)
++{
++	return container_of(fled, struct s2mpb02_led, fled);
++}
++
++static int s2mpb02_led_mode(struct s2mpb02_led *led, unsigned int mode)
++{
++	return regmap_update_bits(led->regmap, S2MPB02_REG_FLED_CTRL1,
++				  S2MPB02_FLED_MODE,
++				  FIELD_PREP(S2MPB02_FLED_MODE, mode));
++}
++
++static int s2mpb02_torch_set(struct led_classdev *cdev,
++			     enum led_brightness brightness)
++{
++	struct led_classdev_flash *fled = lcdev_to_flcdev(cdev);
++	struct s2mpb02_led *led = to_s2mpb02_led(fled);
++	int ret;
++
++	mutex_lock(&led->lock);
++	if (!brightness) {
++		ret = s2mpb02_led_mode(led, S2MPB02_FLED_MODE_PINS);
++		goto out;
++	}
++
++	ret = regmap_update_bits(led->regmap, S2MPB02_REG_FLED_CUR1,
++				 S2MPB02_FLED_TORCH_CUR,
++				 FIELD_PREP(S2MPB02_FLED_TORCH_CUR, brightness));
++	if (!ret)
++		ret = s2mpb02_led_mode(led, S2MPB02_FLED_MODE_TORCH);
++out:
++	mutex_unlock(&led->lock);
++	return ret;
++}
++
++static int s2mpb02_flash_brightness_set(struct led_classdev_flash *fled,
++					u32 brightness)
++{
++	struct s2mpb02_led *led = to_s2mpb02_led(fled);
++	unsigned int n = (brightness - S2MPB02_FLASH_MIN_UA) /
++			 S2MPB02_FLASH_STEP_UA + 1;
++
++	return regmap_update_bits(led->regmap, S2MPB02_REG_FLED_CUR1,
++				  S2MPB02_FLED_FLASH_CUR,
++				  FIELD_PREP(S2MPB02_FLED_FLASH_CUR, n));
++}
++
++static int s2mpb02_flash_timeout_set(struct led_classdev_flash *fled,
++				     u32 timeout)
++{
++	struct s2mpb02_led *led = to_s2mpb02_led(fled);
++	unsigned int n = timeout / S2MPB02_TIMEOUT_STEP_US - 1;
++
++	return regmap_update_bits(led->regmap, S2MPB02_REG_FLED_TIME1,
++				  S2MPB02_FLED_FLASH_TIME,
++				  FIELD_PREP(S2MPB02_FLED_FLASH_TIME, n));
++}
++
++static int s2mpb02_flash_strobe_set(struct led_classdev_flash *fled,
++				    bool state)
++{
++	struct s2mpb02_led *led = to_s2mpb02_led(fled);
++	int ret;
++
++	mutex_lock(&led->lock);
++	/* back to off first: the chip starts a flash on the mode change */
++	ret = s2mpb02_led_mode(led, S2MPB02_FLED_MODE_PINS);
++	if (!ret && state) {
++		ret = s2mpb02_led_mode(led, S2MPB02_FLED_MODE_FLASH);
++		led->strobe_end = jiffies +
++				  usecs_to_jiffies(fled->timeout.val);
++	}
++	if (!ret)
++		fled->led_cdev.brightness = LED_OFF;
++	mutex_unlock(&led->lock);
++
++	return ret;
++}
++
++static int s2mpb02_flash_strobe_get(struct led_classdev_flash *fled,
++				    bool *state)
++{
++	struct s2mpb02_led *led = to_s2mpb02_led(fled);
++	unsigned int val;
++	int ret;
++
++	ret = regmap_read(led->regmap, S2MPB02_REG_FLED_CTRL1, &val);
++	if (ret)
++		return ret;
++
++	/* the mode stays "flash" after the chip has ended it */
++	*state = FIELD_GET(S2MPB02_FLED_MODE, val) == S2MPB02_FLED_MODE_FLASH &&
++		 time_before(jiffies, led->strobe_end);
++	return 0;
++}
++
++static const struct led_flash_ops s2mpb02_flash_ops = {
++	.flash_brightness_set	= s2mpb02_flash_brightness_set,
++	.timeout_set		= s2mpb02_flash_timeout_set,
++	.strobe_set		= s2mpb02_flash_strobe_set,
++	.strobe_get		= s2mpb02_flash_strobe_get,
++};
++
++static u32 s2mpb02_prop(struct fwnode_handle *fwnode, const char *name,
++			u32 def, u32 min, u32 max)
++{
++	u32 val = def;
++
++	fwnode_property_read_u32(fwnode, name, &val);
++	return clamp(val, min, max);
++}
++
++static int s2mpb02_led_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct led_init_data init_data = {};
++	struct fwnode_handle *fwnode;
++	struct led_classdev *cdev;
++	struct led_flash_setting *s;
++	struct s2mpb02_led *led;
++	u32 torch_max;
++	int ret;
++
++	led = devm_kzalloc(dev, sizeof(*led), GFP_KERNEL);
++	if (!led)
++		return -ENOMEM;
++
++	led->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!led->regmap)
++		return dev_err_probe(dev, -ENODEV, "no regmap of the PMIC\n");
++
++	ret = devm_mutex_init(dev, &led->lock);
++	if (ret)
++		return ret;
++
++	fwnode = dev_fwnode(dev);
++	cdev = &led->fled.led_cdev;
++	led->fled.ops = &s2mpb02_flash_ops;
++
++	torch_max = s2mpb02_prop(fwnode, "led-max-microamp",
++				 S2MPB02_TORCH_DEF_MAX_UA, S2MPB02_TORCH_MIN_UA,
++				 S2MPB02_TORCH_MIN_UA +
++				 S2MPB02_TORCH_STEP_UA * (S2MPB02_CUR_MAX - 1));
++	cdev->max_brightness = (torch_max - S2MPB02_TORCH_MIN_UA) /
++			       S2MPB02_TORCH_STEP_UA + 1;
++	cdev->brightness_set_blocking = s2mpb02_torch_set;
++	cdev->flags |= LED_DEV_CAP_FLASH;
++
++	s = &led->fled.brightness;
++	s->min = S2MPB02_FLASH_MIN_UA;
++	s->step = S2MPB02_FLASH_STEP_UA;
++	s->max = s2mpb02_prop(fwnode, "flash-max-microamp",
++			      S2MPB02_FLASH_DEF_MAX_UA, S2MPB02_FLASH_MIN_UA,
++			      S2MPB02_FLASH_MAX_UA);
++	s->max -= (s->max - s->min) % s->step;
++	s->val = s->max;
++
++	s = &led->fled.timeout;
++	s->min = S2MPB02_TIMEOUT_STEP_US;
++	s->step = S2MPB02_TIMEOUT_STEP_US;
++	s->max = s2mpb02_prop(fwnode, "flash-max-timeout-us",
++			      S2MPB02_TIMEOUT_DEF_MAX_US,
++			      S2MPB02_TIMEOUT_STEP_US, S2MPB02_TIMEOUT_MAX_US);
++	s->max -= s->max % s->step;
++	s->val = s->max;
++
++	/* LED off, controlled by the (low) pins; no low-voltage mode */
++	ret = regmap_update_bits(led->regmap, S2MPB02_REG_FLED_CTRL1,
++				 S2MPB02_FLED_MODE | S2MPB02_FLED_LV_EN, 0);
++	/* the IR LED must not follow the torch */
++	if (!ret)
++		ret = regmap_write(led->regmap, S2MPB02_REG_FLED_CTRL2,
++				   S2MPB02_FLED_CTRL2_IRLED);
++	if (!ret)
++		ret = s2mpb02_flash_brightness_set(&led->fled,
++						   led->fled.brightness.val);
++	if (!ret)
++		ret = s2mpb02_flash_timeout_set(&led->fled,
++						led->fled.timeout.val);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot set up the LED\n");
++
++	init_data.fwnode = fwnode;
++	init_data.devicename = "s2mpb02";
++	init_data.default_label = "flash";
++
++	ret = devm_led_classdev_flash_register_ext(dev, &led->fled,
++						   &init_data);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot register the LED\n");
++
++	return 0;
++}
++
++static void s2mpb02_led_shutdown(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct regmap *regmap = dev_get_regmap(dev->parent, NULL);
++
++	if (regmap)
++		regmap_update_bits(regmap, S2MPB02_REG_FLED_CTRL1,
++				   S2MPB02_FLED_MODE, 0);
++}
++
++static const struct of_device_id s2mpb02_led_of_match[] = {
++	{ .compatible = "samsung,s2mpb02-flash" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, s2mpb02_led_of_match);
++
++static struct platform_driver s2mpb02_led_driver = {
++	.probe = s2mpb02_led_probe,
++	.shutdown = s2mpb02_led_shutdown,
++	.driver = {
++		.name = "leds-s2mpb02",
++		.of_match_table = s2mpb02_led_of_match,
++	},
++};
++module_platform_driver(s2mpb02_led_driver);
++
++MODULE_DESCRIPTION("Samsung S2MPB02 flash LED driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/regulator/s2mpb02-regulator.c b/drivers/regulator/s2mpb02-regulator.c
+index 1a3d2979c..038394c0f 100644
+--- a/drivers/regulator/s2mpb02-regulator.c
++++ b/drivers/regulator/s2mpb02-regulator.c
+@@ -5,7 +5,8 @@
+  * The S2MPB02 powers the camera modules of Exynos phones (Galaxy S8 and
+  * others). It has two bucks, a buck-boost, 18 LDOs and a flash LED driver;
+  * this driver handles the LDOs, BUCK2 (the rear camera's companion chip),
+- * and BUCK1 and the buck-boost, which supply the LDOs (on/off only).
++ * and BUCK1 and the buck-boost, which supply the LDOs (on/off only). The
++ * flash LED is a child node, for leds-s2mpb02 (it shares the regmap).
+  *
+  * Register layout from the Samsung vendor kernel (s2mpb02-private.h).
+  */
+@@ -13,6 +14,7 @@
+ #include <linux/i2c.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/of_platform.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/driver.h>
+ #include <linux/regulator/of_regulator.h>
+@@ -187,7 +189,8 @@ static int s2mpb02_probe(struct i2c_client *client)
+ 	if (IS_ERR(rdev))
+ 		return dev_err_probe(dev, PTR_ERR(rdev), "failed to register buck2\n");
+ 
+-	return 0;
++	/* the flash LED */
++	return devm_of_platform_populate(dev);
+ }
+ 
+ static const struct of_device_id s2mpb02_of_match[] = {

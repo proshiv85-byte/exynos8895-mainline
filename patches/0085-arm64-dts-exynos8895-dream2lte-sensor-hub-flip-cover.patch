@@ -1,7 +1,7 @@
 From 5069af95502dc2b768753525bcc851eb5f1c0cce Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Sun, 13 Dec 2026 14:45:15 +0200
-Subject: [PATCH 85/89] arm64: dts: exynos8895-dream2lte: sensor hub, flip
+Subject: [PATCH 85/91] arm64: dts: exynos8895-dream2lte: sensor hub, flip
  cover switch
 
 Add the BCM4773 sensor hub on USI8/spi_10 with its handshake GPIOs,

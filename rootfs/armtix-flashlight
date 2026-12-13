@@ -1,0 +1,17 @@
+#!/bin/sh
+# armtix-flashlight [on|off|toggle|low|status]  - the rear flash as a torch
+# (/sys/class/leds/white:flash, the S2MPB02 driver). on = full (240 mA),
+# low = 60 mA; no argument toggles.
+L=/sys/class/leds/white:flash
+[ -e "$L/brightness" ] || { echo "armtix-flashlight: no flash LED" >&2; exit 1; }
+max=$(cat "$L/max_brightness")
+cur=$(cat "$L/brightness")
+case ${1:-toggle} in
+	on)     n=$max ;;
+	low)    n=3 ;;
+	off)    n=0 ;;
+	toggle) if [ "$cur" -gt 0 ]; then n=0; else n=$max; fi ;;
+	status) if [ "$cur" -gt 0 ]; then echo on; else echo off; fi; exit 0 ;;
+	*) echo "usage: $0 [on|off|toggle|low|status]" >&2; exit 1 ;;
+esac
+echo "$n" > "$L/brightness"

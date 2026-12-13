@@ -1,7 +1,7 @@
 From c4ffef8f4bf36a21be4aa11cfdce0b724c2478d7 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Sun, 13 Dec 2026 16:21:34 +0200
-Subject: [PATCH 87/89] arm64: dts: exynos8895-dreamlte: build on the common
+Subject: [PATCH 87/91] arm64: dts: exynos8895-dreamlte: build on the common
  S8/Note 8 dtsi
 
 Describe the Galaxy S8 with everything that works on the S8+: include
