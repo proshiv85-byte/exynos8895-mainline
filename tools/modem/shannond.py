@@ -14,10 +14,18 @@
 #   pdp define <cid> <apn>  GPRS define PDP context (IPv4)
 #   pdp lte <cid> <apn>     LTE initial attach profile
 #   pdp up|down <cid>       activate / deactivate the PDP context
-#   status                  SIM / phone state / data calls seen so far
+#   dial <number>           voice call (ATD<number>;)
+#   answer                  answer the ringing call (ATA)
+#   hangup                  end the voice calls (AT+CHUP)
+#   status                  SIM / phone state / data calls / voice calls
+#
+# Voice calls are followed through the CP's IPC call status (group 0x02,
+# index 0x05) and logged as "voice ..." lines; incoming calls also through
+# IPC 0x0202 and the RING / +CLIP lines on the AT channel. There is no call
+# audio yet (that needs the CP <-> ABOX voice path).
 #
 # The message layouts are those of Samsung's libsec-ril (IpcProtocol41*).
-# This is a test tool, not a RIL: no SMS, calls, PIN entry or roaming logic.
+# This is a test tool, not a RIL: no SMS, PIN entry or roaming logic.
 import os, select, socket, struct, subprocess, sys, time
 
 NV = os.environ.get('NV', '/root/modem/cbdroot/efs/nv_data.bin')
@@ -25,7 +33,9 @@ SOCK = os.environ.get('SOCK', '/run/shannon.sock')
 LOG = open(os.environ.get('LOG', '/root/modem/shannond.log'), 'a', buffering=1)
 AT_TIMEOUT = float(os.environ.get('AT_TIMEOUT', '30'))
 t0 = time.time()
-state = {'sim': None, 'phone': None, 'calls': {}}
+state = {'sim': None, 'phone': None, 'calls': {}, 'voice': {}, 'clip': None}
+# IPC call status values (libsamsung-ipc names; 1, 3 and 4 seen so far)
+CALL_STATES = {1: 'dialing', 2: 'alerting', 3: 'connected', 4: 'released'}
 
 
 def log(*a):
@@ -81,6 +91,20 @@ def ipc_input(b):
         state['sim'] = d[0]
     elif (g, i) == (0x01, 0x07) and d:        # phone state
         state['phone'] = d[0]
+    elif (g, i) == (0x02, 0x05) and len(d) >= 4:    # voice call status
+        # type, call id, ?, status, ?, end cause
+        cid, st = d[1], CALL_STATES.get(d[3], 'state %d' % d[3])
+        cause = d[5] if len(d) > 5 else 0
+        log('voice call %d: %s%s' % (cid, st, ' (cause %d)' % cause if cause else ''))
+        if cid == 0:
+            pass                # before the CP has given the call an id
+        elif st == 'released':
+            state['voice'].pop(cid, None)
+        else:
+            state['voice'][cid] = st
+    elif (g, i) == (0x02, 0x02):                 # incoming call
+        log('voice incoming call (IPC):', d[:32].hex(' '))
+        state['voice'][d[1] if len(d) > 1 else 0] = 'incoming'
     elif (g, i) == (0x0d, 0x09) and len(d) >= 15:   # GPRS IP configuration
         cid, ip = d[0], '.'.join(str(x) for x in d[3:7])
         dns = ['.'.join(str(x) for x in d[7:11]), '.'.join(str(x) for x in d[11:15])]
@@ -171,7 +195,12 @@ def at_input(b):
     else:
         for line in at_buf.split(b'\r\n'):
             if line.strip():
-                log('at unsolicited:', line.decode(errors='replace'))
+                t = line.decode(errors='replace').strip()
+                log('at unsolicited:', t)
+                if t == 'RING' or t.startswith('+CRING'):
+                    log('voice ringing, from %s' % state['clip'])
+                elif t.startswith('+CLIP:'):
+                    state['clip'] = t.split('"')[1] if '"' in t else t[6:].strip()
         at_buf = b''
 
 
@@ -186,8 +215,19 @@ def command(conn, line):
     w = line.split()
     if not w:
         return reply(conn, '')
+    at = None
     if w[0] == 'at':
-        at_queue.append((conn, line[3:]))
+        at = line[3:]
+    elif w[0] == 'dial':
+        if len(w) != 2 or not all(c in '0123456789+*#' for c in w[1]):
+            return reply(conn, 'usage: dial <number>')
+        at = 'ATD%s;' % w[1]
+    elif w[0] == 'answer':
+        at = 'ATA'
+    elif w[0] == 'hangup':
+        at = 'AT+CHUP'
+    if at is not None:
+        at_queue.append((conn, at))
         if len(at_queue) == 1:
             at_send_next()
         return
@@ -205,9 +245,9 @@ def command(conn, line):
         elif w[0] == 'pdp' and w[1] in ('up', 'down'):
             s = ipc_send(msg_pdp_state(int(w[2]), w[1] == 'up'))
         elif w[0] == 'status':
-            return reply(conn, 'sim %s phone %s calls %s' % (
+            return reply(conn, 'sim %s phone %s calls %s voice %s' % (
                 None if state['sim'] is None else hex(state['sim']),
-                state['phone'], state['calls']))
+                state['phone'], state['calls'], state['voice']))
         else:
             return reply(conn, 'unknown command')
     except (IndexError, ValueError) as e:

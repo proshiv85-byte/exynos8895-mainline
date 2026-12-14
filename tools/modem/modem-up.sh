@@ -33,7 +33,7 @@ for i in $(seq 1 40); do shc status | grep -q "sim 0x8[23]" && break; sleep 1; d
 shc status | grep -q "sim 0x8[23]" || { echo "no SIM ready"; shc status; exit 1; }
 shc "radio on" "mobiledata on" "pdp define 1 $APN" "pdp lte 1 $APN" >/dev/null
 sleep 3
-AT_TIMEOUT=10 shc "at AT+CFUN=1" "at AT+CREG=2" "at AT+CEREG=2" >/dev/null
+AT_TIMEOUT=10 shc "at AT+CFUN=1" "at AT+CREG=2" "at AT+CEREG=2" "at AT+CLIP=1" >/dev/null
 shc "at AT+COPS=0" >/dev/null
 for i in $(seq 1 30); do shc "at AT+CEREG?" "at AT+CREG?" | grep -q "REG: 2,[15]" && break; sleep 2; done
 shc "pdp up 1" >/dev/null

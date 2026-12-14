@@ -2,9 +2,10 @@
 
 State 2026-11-28: the CP boots on mainline, registers on LTE, and mobile data
 works on `rmnet0` (13.5 Mbit/s down, ~1 Mbit/s up on my indoor test, ping
-15–30 ms). AT commands work. SMS, voice calls (needs the CP↔ABOX audio
-path), PIN entry, IMS/VoLTE and suspend with the CP up are untested or
-missing.
+15–30 ms). AT commands work. Since 2026-12-14 voice calls connect (dialing
+out on 2G, hang-up) but have **no audio** yet: that needs the CP↔ABOX voice
+path. SMS, incoming calls, PIN entry, IMS/VoLTE and suspend with the CP up
+are untested or missing.
 
 ## Pieces
 
@@ -91,13 +92,43 @@ missing.
   is ready; contexts brought up with `AT+CGACT` are not routed to `rmnet`
   (activate through IPC `0d 04` instead)
 
+## Voice calls
+
+Call control works with plain AT commands on `umts_router` (`shc "dial
+<number>"`, `answer`, `hangup` = `ATD<number>;`, `ATA`, `AT+CHUP`). Tested on
+Kyivstar (2G voice, `CREG: 2,1`, AcT 0) by calling the free service number:
+
+- `ATD466;` returns `OK` at once; `AT+CLCC` returns ERROR while dialing, then
+  `+CLCC: 0,1,0,1,0,"466",0` once connected (stat 0 = active)
+- the CP reports each change as IPC `02 05` (call status): `type, id, ?,
+  status, ?, end cause`. Seen: status 1 dialing (first with id 0, then the
+  real id 1), 3 connected (~5 s later), 4 released with cause 5 after
+  `AT+CHUP`. `shannond` logs them as `voice call N: ...` and lists the calls
+  in `status`
+- `AT+CLIP=1` and `AT+CRC=1` are accepted (caller ID / ring type for
+  incoming calls: not tried yet); `AT+CSVM?` (voicemail number) is not
+  supported
+
+Call audio, from the vendor kernel and audio HAL (`/vendor/etc/mixer_paths.xml`):
+the HAL starts two ABOX streams marked `"call"` in the DT, `baseband_link` 4
+= RDMA4 (downlink, CP → AP) and `baseband_capture_link` 10 = WDMA2 (uplink),
+without feeding them: the voice processing firmware (VSS, loaded by `cbd`
+into the CP's shared memory, IOVA 0xA0000000 for the ABOX) connects them to
+the CP. `route-cp-tx` sets `ABOX NSRC1 = UAIF0` (mic → WDMA2); the downlink
+uses the normal playback route to UAIF0 and the device path (`incall_nb-handset`
+= `route-playback` + `dev-handset-left-ch`, the earpiece). The vendor
+`abox-vss` driver only clears a magic word at `cp_size + 0x500000` in the
+shared memory.
+
 ## Next
 
 - replace `cbd` with an own loader (the sequence above is all it does), so
   no Android binaries are needed
 - serve the RFS file requests (OMC/audio data), write NV back to EFS safely
   (and `nv_data.bin.md5`)
+- call audio: RDMA4 / WDMA2 as "call" streams in the ABOX driver, NSRC1
+  routing, the VSS magic word (see Voice calls)
+- incoming calls (`RING` / `+CLIP`, IPC `02 02`), SMS
 - a tty for the AT channel and a ModemManager/oFono backend, or a small RIL
-  for SMS and calls; the CP↔ABOX audio path for voice
 - CP crash handling (CRASH_EXIT, watchdog), suspend with the CP running
   (wakelock/status bits), DT binding and cleanup for upstream
