@@ -18,8 +18,8 @@ are untested or missing.
     CP_CTRL_S/NS) and the PMU reset sequencer
   - the AP↔CP mailbox (MCU_IPC at 0x15b40000, SPI 97)
   - `/dev/umts_boot0` with the vendor ioctls (XMIT_BOOT, SECURITY_REQ,
-    MODEM_ON, BOOT_ON/OFF, DL_START, STATUS, ...) so Samsung's `cbd` boots
-    the CP
+    MODEM_ON, BOOT_ON/OFF, DL_START, STATUS, ...): Samsung's `cbd` or
+    `shannond.py` boot the CP
   - the SBD ring buffers in the IPC region (same layout as the vendor
     driver, 8 link channels), the legacy boot queue, the zerocopy DL ring of
     the packet data channel (the CP always uses it as zerocopy: each DL slot
@@ -29,12 +29,11 @@ are untested or missing.
     netdevs `rmnet0..7`
   - debugfs `shannon/rings` (ring pointers), module parameter `dump_rx`
 - **User space** ([`tools/modem/`](../tools/modem)):
-  - `setup.sh` (once, on the phone): bionic chroot `/root/modem/cbdroot`
-    with Samsung's `cbd` from the phone's VENDOR partition, the bootstrap
-    linker/libc and liblog/libcutils/libc++/libbase from SYSTEM, and a copy
-    of EFS (the CP's NV lives in `efs/nv_data.bin`; the real EFS is only
-    mounted read-only)
-  - `modem-up.sh`: loads the module, starts `shannond.py`, runs `cbd`, turns
+  - `setup.sh` (once, on the phone): finds RADIO (`radio.conf`) and copies
+    EFS to `/root/modem/efs` (the CP's NV lives in `efs/nv_data.bin`; the
+    real EFS is only mounted read-only)
+  - `modem-up.sh`: loads the module, starts `shannond.py` (which boots the
+    CP from RADIO, the sequence below, ~4 s), turns
     the radio on, sets the APN (`APN=internet` default) and brings up the
     data call; `rmnet0` gets the address, DNS servers go to
     `/run/shannon-rmnet0.dns`
@@ -44,7 +43,7 @@ are untested or missing.
   - routing is left alone: use `ping -I rmnet0`, `curl --interface rmnet0`,
     or add a default route via `rmnet0` yourself
 
-## Boot sequence (what cbd does, strace + driver log)
+## Boot sequence (what cbd does, strace + driver log; `shannond.py` does the same)
 
 1. reads the TOC of RADIO (`sda10`): BOOT → CP 0x40000000 (= AP 0xf4c00000),
    MAIN → +0x10000, VSS → +0x7a00000, NV (`/efs/nv_data.bin`) → +0x5900000
@@ -57,7 +56,14 @@ are untested or missing.
 4. the CP sends `INIT_START`: the AP builds the SBD descriptors and answers
    `PIF_INIT_DONE`; then `PHONE_START` every 100 ms until `INIT_END`, which
    goes out once `umts_ipc0` and `umts_rfs0` are both open
-5. cbd keeps `umts_boot0` open to watch for crashes
+   (between DL_START and BOOT_OFF: a handshake on `umts_boot0` itself,
+   write u32 `0x900d` → read `0xa00d`, write `0x9f00` → read `0xaf00`;
+   cbd sends the images in 62 KiB XMIT_BOOT chunks, one call per image
+   works as well; NV is `nv_data.bin`, 1 MiB, at CP 0x45900000)
+5. cbd keeps `umts_boot0` open to watch for crashes; after BOOT_OFF it
+   clears the CP boot log (`CLR_CP_BOOTLOG`). Its other steps don't matter
+   on mainline: a 5 s wait for an Android NV property, the dual-SIM
+   setting from `/efs/factory.prop` (the driver sets single SIM)
 
 ## Protocols
 
@@ -112,8 +118,8 @@ Kyivstar (2G voice, `CREG: 2,1`, AcT 0) by calling the free service number:
 Call audio, from the vendor kernel and audio HAL (`/vendor/etc/mixer_paths.xml`):
 the HAL starts two ABOX streams marked `"call"` in the DT, `baseband_link` 4
 = RDMA4 (downlink, CP → AP) and `baseband_capture_link` 10 = WDMA2 (uplink),
-without feeding them: the voice processing firmware (VSS, loaded by `cbd`
-into the CP's shared memory, IOVA 0xA0000000 for the ABOX) connects them to
+without feeding them: the voice processing firmware (VSS, loaded with the CP
+image into the CP's shared memory, IOVA 0xA0000000 for the ABOX) connects them to
 the CP. `route-cp-tx` sets `ABOX NSRC1 = UAIF0` (mic → WDMA2); the downlink
 uses the normal playback route to UAIF0 and the device path (`incall_nb-handset`
 = `route-playback` + `dev-handset-left-ch`, the earpiece). The vendor
@@ -122,8 +128,6 @@ shared memory.
 
 ## Next
 
-- replace `cbd` with an own loader (the sequence above is all it does), so
-  no Android binaries are needed
 - serve the RFS file requests (OMC/audio data), write NV back to EFS safely
   (and `nv_data.bin.md5`)
 - call audio: RDMA4 / WDMA2 as "call" streams in the ABOX driver, NSRC1

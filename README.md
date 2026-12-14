@@ -48,7 +48,7 @@ As tested on the S8+:
 | Flashlight | works: the rear flash LED on the S2MPB02 camera PMIC (new driver, `leds-s2mpb02`) as `/sys/class/leds/white:flash`: torch 20–240 mA through `brightness`, a 1.25 A flash through the flash LED class (`flash_strobe`, up to 500 ms); `armtix-flashlight` and a Flashlight launcher in [`rootfs`](rootfs). The camera doesn't fire it yet. The iris scanner's IR LED, on the same chip, is set up as Samsung does (out of reset it glows with the torch) but not used |
 | Vibration, notification LED | works: the MAX77865 haptic block on SoC PWM1 as a force-feedback input device (`max77865-haptic`, `fftest`), driven at the motor's 160 Hz (the PWM's timers count from OSCCLK, patches 0063/0064), the RGB LED as `red/green/blue:status` LED class devices (`max77865-pmic`, patch by [homecharlygit](https://github.com/homecharlygit) from the [ztOS S8+ port](https://github.com/homecharlygit/ztOS/tree/samsung-dream2lte)) |
 | Suspend | suspend-to-idle (s2idle, `echo mem > /sys/power/state`): devices and the screen are off, the CPUs idle until the power key or the RTC alarm wakes the phone. No deep sleep yet (the SoC stays powered) |
-| Modem (Shannon CP) | boots, registers on LTE, mobile data works on `rmnet0` (~13 Mbit/s down on my test); AT commands on `/dev/umts_router`. Needs Samsung's `cbd` from the phone's VENDOR partition in a small chroot and the test tools in [`tools/modem`](tools/modem), see [notes/modem.md](notes/modem.md). Voice calls connect (dialing out on 2G, hang-up: `shc "dial <number>"`) but have no audio yet; no SMS/ModemManager yet |
+| Modem (Shannon CP) | boots, registers on LTE, mobile data works on `rmnet0` (~13 Mbit/s down on my test); AT commands on `/dev/umts_router`. The test tools in [`tools/modem`](tools/modem) boot the CP from the RADIO partition themselves (no Android binaries), see [notes/modem.md](notes/modem.md). Voice calls connect (dialing out on 2G, hang-up: `shc "dial <number>"`) but have no audio yet; no SMS/ModemManager yet |
 | Sensors | accelerometer, gyroscope, magnetometer, barometer, light, proximity work as IIO devices behind the BCM4773 sensor hub (new driver, `bcm4773-sensorhub`); screen rotation, light and proximity through iio-sensor-proxy. Needs Samsung's `lhd` from the VENDOR partition in a small chroot and the hub patch from Samsung's kernel, see [`tools/sensorhub`](tools/sensorhub) and [notes/sensors.md](notes/sensors.md). Flip cover hall sensor as a lid switch |
 | Cameras | front camera (S5K3H1, 8 MP) works: raw capture at 3264x2448 / 1632x1224, 30 fps, through the CSIS MIPI receiver's own DMA (no Samsung ISP); libcamera's software ISP makes it a normal camera (needs the libcamera patches in [`tools/libcamera`](tools/libcamera)), see [notes/camera.md](notes/camera.md). Contrast autofocus (libcamera patch). Rear camera (S5K2L2, 12 MP, behind the 73C3 companion chip) works at 2016x1512, 30 fps, through CSIS0, with autofocus and OIS, and at 4032x3024 |
 
@@ -75,8 +75,8 @@ As tested on the S8+:
   Bayer frames, with the camera DVFS level set through the APM while
   streaming
 - Shannon modem (new driver, `samsung-shannon`): CP power through the
-  secure monitor, the AP↔CP mailbox, firmware loading with Samsung's `cbd`
-  (same `umts_boot0` ioctls as the vendor driver), the SBD shared memory
+  secure monitor, the AP↔CP mailbox, firmware loading through `umts_boot0`
+  (same ioctls as the vendor driver), the SBD shared memory
   rings, `umts_*` IPC/AT character devices and `rmnet` raw-IP interfaces
 - BCM4773 sensor hub (new driver, `bcm4773-sensorhub`): the SPI link with its
   handshake GPIOs, the character devices Samsung's `lhd` uses to load the hub

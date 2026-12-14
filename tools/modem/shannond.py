@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # Minimal Samsung Shannon modem daemon for the mainline samsung-shannon driver.
 #
+# Boots the CP from the RADIO partition (RADIO=/dev/sdXN) through
+# /dev/umts_boot0, the way Samsung's cbd does, and keeps it open.
 # Owns /dev/umts_ipc0 (Samsung IPC), /dev/umts_rfs0 (RFS: the CP's file
 # access to the AP) and /dev/umts_router (3GPP AT commands), logs the IPC
 # traffic, answers the CP's NV read/write requests against a working copy of
@@ -26,9 +28,10 @@
 #
 # The message layouts are those of Samsung's libsec-ril (IpcProtocol41*).
 # This is a test tool, not a RIL: no SMS, PIN entry or roaming logic.
-import os, select, socket, struct, subprocess, sys, time
+import ctypes, fcntl, os, select, socket, struct, subprocess, sys, time
 
-NV = os.environ.get('NV', '/root/modem/cbdroot/efs/nv_data.bin')
+NV = os.environ.get('NV', '/root/modem/efs/nv_data.bin')
+RADIO = os.environ.get('RADIO')
 SOCK = os.environ.get('SOCK', '/run/shannon.sock')
 LOG = open(os.environ.get('LOG', '/root/modem/shannond.log'), 'a', buffering=1)
 AT_TIMEOUT = float(os.environ.get('AT_TIMEOUT', '30'))
@@ -40,6 +43,78 @@ CALL_STATES = {1: 'dialing', 2: 'alerting', 3: 'connected', 4: 'released'}
 
 def log(*a):
     LOG.write('%9.3f ' % (time.time() - t0) + ' '.join(str(x) for x in a) + '\n')
+
+
+# ------------------------------------------------------------ CP boot
+# ioctls of the vendor modem_v1 driver, _IO('o', nr)
+IOCTL_MODEM_ON = 0x6f19
+IOCTL_MODEM_BOOT_ON = 0x6f22
+IOCTL_MODEM_BOOT_OFF = 0x6f23
+IOCTL_MODEM_DL_START = 0x6f28
+IOCTL_MODEM_XMIT_BOOT = 0x6f40
+IOCTL_MODEM_CLR_CP_BOOTLOG = 0x6f48
+IOCTL_SECURITY_REQ = 0x6f53
+CP_BASE = 0x40000000            # the CP's address of the modem memory
+NV_SIZE = 0x100000
+
+
+def read_toc(dev):
+    # 32-byte entries: name[12], file offset, CP load address, size, crc, id
+    with open(dev, 'rb') as f:
+        d = f.read(512)
+    toc = {}
+    for i in range(0, 512, 32):
+        name = d[i:i + 12].split(b'\0')[0].decode()
+        if not name:
+            break
+        toc[name] = struct.unpack('<5I', d[i + 12:i + 32])[:3]
+    return toc
+
+
+def xmit(boot, data, cp_addr):
+    buf = ctypes.create_string_buffer(data, len(data))
+    # struct modem_firmware: binary, size, m_offset, b_offset, mode, len
+    arg = struct.pack('<QIIIII', ctypes.addressof(buf), len(data),
+                      cp_addr - CP_BASE, 0, 0, len(data))
+    fcntl.ioctl(boot, IOCTL_MODEM_XMIT_BOOT, arg)
+
+
+def security_req(boot, mode, size_boot=0, size_main=0):
+    fcntl.ioctl(boot, IOCTL_SECURITY_REQ,
+                    struct.pack('<IIII', mode, size_boot, size_main, 0))
+    log('security request mode %d' % mode)
+
+
+def handshake(boot, req, resp):
+    os.write(boot, struct.pack('<I', req))
+    r = struct.unpack('<I', os.read(boot, 4))[0]
+    if r != resp:
+        raise RuntimeError('boot handshake %#x: got %#x, expected %#x' % (req, r, resp))
+
+
+def boot_cp():
+    toc = read_toc(RADIO)
+    log('RADIO', RADIO, ' '.join('%s@%#x' % (n, t[1]) for n, t in toc.items()))
+    boot = os.open('/dev/umts_boot0', os.O_RDWR)
+    security_req(boot, 2)
+    with open(RADIO, 'rb') as f:
+        for name in ('BOOT', 'MAIN', 'VSS'):
+            off, addr, size = toc[name]
+            f.seek(off)
+            xmit(boot, f.read(size), addr)
+    with open(NV, 'rb') as f:
+        xmit(boot, f.read(NV_SIZE), toc['NV'][1])
+    # the secure world checks BOOT and MAIN and opens the memory to the CP
+    security_req(boot, 0, toc['BOOT'][2], toc['MAIN'][2])
+    fcntl.ioctl(boot, IOCTL_MODEM_ON)
+    fcntl.ioctl(boot, IOCTL_MODEM_BOOT_ON)
+    fcntl.ioctl(boot, IOCTL_MODEM_DL_START)
+    handshake(boot, 0x900d, 0xa00d)
+    handshake(boot, 0x9f00, 0xaf00)
+    fcntl.ioctl(boot, IOCTL_MODEM_BOOT_OFF)     # waits for PHONE_START
+    fcntl.ioctl(boot, IOCTL_MODEM_CLR_CP_BOOTLOG)
+    log('CP booted')
+    return boot
 
 
 ipc = os.open('/dev/umts_ipc0', os.O_RDWR)
@@ -265,6 +340,8 @@ srv.bind(SOCK)
 srv.listen(4)
 clients = {}
 log('started')
+# kept open: closing it doesn't stop the CP, but the vendor daemon watches it
+boot = boot_cp() if RADIO else None
 
 while True:
     r, _, _ = select.select([ipc, rfs, rt, srv] + list(clients), [], [], 1)
