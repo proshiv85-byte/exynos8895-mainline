@@ -10,7 +10,7 @@ tree for the phone it boots on. It is developed and tested on the **S8+
 
 > [!NOTE]
 > **Almost all of the hardware works** (see the table below). Still missing:
-> the earpiece and microphones, calls and SMS, and deep sleep.
+> calls and SMS, and deep sleep.
 > Nothing here is upstream yet, so keep a working boot image and TWRP at hand
 > when flashing.
 
@@ -44,7 +44,7 @@ As tested on the S8+:
 | Video decoding (MFC) | works: H.264, HEVC, VP8, VP9 through V4L2 (the older codecs it lists are untested), e.g. FFmpeg's `h264_v4l2m2m`; in Firefox for H.264/HEVC with the patched libavcodec below (1080p at ~4% CPU); VP9 in Firefox still in software |
 | Bluetooth | works (BCM4361 over UART1, BlueZ): pairing, A2DP headphones through PulseAudio. Needs the vendor patch file, see Rootfs notes |
 | USB host (OTG) | works through the USB-C controller (S2MM005) with 5 V from the charger (up to 1.5 A). Devices without the CC resistor (cheap USB-C gadgets) aren't detected, also not by the Samsung kernel: `echo source > /sys/class/typec/port0/port_type` forces host mode, `dual` goes back (do that before plugging in a PC or charger) |
-| Audio | headphone jack playback works (ABOX with the vendor Calliope firmware, CS47L93 codec), 48 kHz; needs the firmware, see Rootfs notes. loudspeaker works too (MAX98506 on UAIF4, [notes](notes/loudspeaker.md)); earpiece, mics and jack detection not yet. USB audio devices work |
+| Audio | headphones, loudspeaker (MAX98506 on UAIF4, [notes](notes/loudspeaker.md)) and earpiece play (ABOX with the vendor Calliope firmware, CS47L93 codec), 48 kHz; the main and the second mic record. Jack detection switches between headphones and loudspeaker; the headset mic and buttons are untested. Needs the firmware, see Rootfs notes. USB audio devices work, USB mics too |
 | Flashlight | works: the rear flash LED on the S2MPB02 camera PMIC (new driver, `leds-s2mpb02`) as `/sys/class/leds/white:flash`: torch 20–240 mA through `brightness`, a 1.25 A flash through the flash LED class (`flash_strobe`, up to 500 ms); `armtix-flashlight` and a Flashlight launcher in [`rootfs`](rootfs). The camera doesn't fire it yet. The iris scanner's IR LED, on the same chip, is set up as Samsung does (out of reset it glows with the torch) but not used |
 | Vibration, notification LED | works: the MAX77865 haptic block on SoC PWM1 as a force-feedback input device (`max77865-haptic`, `fftest`), driven at the motor's 160 Hz (the PWM's timers count from OSCCLK, patches 0063/0064), the RGB LED as `red/green/blue:status` LED class devices (`max77865-pmic`, patch by [homecharlygit](https://github.com/homecharlygit) from the [ztOS S8+ port](https://github.com/homecharlygit/ztOS/tree/samsung-dream2lte)) |
 | Suspend | suspend-to-idle (s2idle, `echo mem > /sys/power/state`): devices and the screen are off, the CPUs idle until the power key or the RTC alarm wakes the phone. No deep sleep yet (the SoC stays powered) |
@@ -237,7 +237,10 @@ phone.** What differs:
 - S8: smaller panel and battery (3000 mAh), its own magnetometer calibration
   and accelerometer mounting. The touchscreen is a Samsung S6SY761 on some
   units and an STM FTS on others: both are described, the absent one fails
-  to probe.
+  to probe. The S6SY761 fixes (power cycling, retries, palm reporting) and
+  the rear camera's 270° mounting come from
+  [Saihaj Johal](https://github.com/sjohal21)'s S8 port and were tested on
+  his S8.
 - Note 8: 6 GB of RAM (S-Boot's banks are passed on), other secure memory
   carve-outs, an S6SY661 touchscreen, 3300 mAh battery, its own sensor hub
   patch (`bcm4773-sensorhub-great.patch`, see

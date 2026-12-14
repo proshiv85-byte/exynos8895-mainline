@@ -1,7 +1,7 @@
 From ee385d4a0706eadbb24f04ec4d5133261083a68a Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Sun, 13 Dec 2026 20:20:43 +0000
-Subject: [PATCH 095/106] Input: s6sy761 - retry device id/firmware checks
+Subject: [PATCH 095/109] Input: s6sy761 - retry device id/firmware checks
  after power on, log failures
 
 On the Galaxy S8 the probe failed silently on some boots while a later

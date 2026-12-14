@@ -1,0 +1,646 @@
+From f71e38c1d37fa1ef0b8555279655872f44c69b99 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Mon, 14 Dec 2026 18:32:03 +0200
+Subject: [PATCH 108/109] ASoC: samsung: dream_cs47l93: jack detection, mics
+ and earpiece
+
+Jack detection: mainline madera has no accessory detection, so the card
+does a reduced version of what the vendor's switch-madera does. JD1 and
+JD2 drive the MICD clamp (both must see a plug); its rise and fall
+interrupts signal removal and insertion. On insertion one mic detect
+measurement in ADC mode, with MICBIAS2A on, tells a headset (1258 ohms
+or more, or open) from headphones (short). With a headset, mic detect
+stays on in level mode for the four buttons. The output follows the
+jack: headphones when plugged in, the loudspeaker when not; the Output
+control still overrides it. The codec's GP switch is set as Samsung's
+DT does (cirrus,gpsw = <3>). No headphone impedance measurement and no
+moisture detection.
+
+Microphones: the main one (bottom, DMIC on IN3), the second one (top,
+DMIC on IN2) and the headset mic (IN1BL), picked with the codec's
+AIF1TX inputs; DAPM powers their mic bias.
+
+Earpiece: OUT3 on HPOUT4, a third choice of the Output control.
+
+Tested on the S8+: plug and unplug with headphones switch the output
+both ways; the main mic, the second mic and the earpiece work. The
+headset mic and buttons are untested (no wired four-pole headset).
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ sound/soc/samsung/dream_cs47l93.c | 510 ++++++++++++++++++++++++++++--
+ 1 file changed, 483 insertions(+), 27 deletions(-)
+
+diff --git a/sound/soc/samsung/dream_cs47l93.c b/sound/soc/samsung/dream_cs47l93.c
+index e2559f1a9..d42efc174 100644
+--- a/sound/soc/samsung/dream_cs47l93.c
++++ b/sound/soc/samsung/dream_cs47l93.c
+@@ -1,19 +1,41 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Galaxy S8, S8+ and Note 8 sound card: ABOX UAIF0 -> CS47L93 AIF1 for the
+- * headphones, UAIF4 -> MAX98506 for the loudspeaker
++ * Galaxy S8, S8+ and Note 8 sound card: ABOX UAIF0 <-> CS47L93 AIF1 for the
++ * headphones, the earpiece and the microphones, UAIF4 -> MAX98506 for the
++ * loudspeaker
+  *
+  * ABOX is the I2S clock master of both. The codec runs SYSCLK at
+  * 98.304 MHz from FLL1, locked to MCLK1 (26 MHz from the SoC's XCLKOUT), as
+- * the vendor kernel does. One stream plays on either output, chosen with
+- * the "Output" control: without jack detection there is no automatic
+- * switch yet.
++ * the vendor kernel does. One stream plays on one output, chosen with the
++ * "Output" control; plugging into the jack switches it from the speaker to
++ * the headphones and back.
++ *
++ * Microphones: the main one (bottom, DMIC on IN3), the second one (top, DMIC
++ * on IN2) and the headset mic (IN1BL). Which one is recorded is picked with
++ * the codec's "AIF1TX1 Input 1" / "AIF1TX2 Input 1" controls; DAPM powers
++ * its mic bias.
++ *
++ * Jack detection: mainline madera has no accessory detection, so the card
++ * does a reduced version of what the vendor's switch-madera does. JD1 and
++ * JD2 drive the MICD clamp (both must see a plug); its rise/fall interrupts
++ * signal removal/insertion. On insertion one mic detect measurement in ADC
++ * mode, with MICBIAS2A on, tells a headset (mic: 1258 ohms or more, or
++ * open) from headphones (short). With a headset, mic detect stays on in
++ * level mode for the buttons. No headphone impedance measurement and no
++ * moisture detection.
+  */
+ 
++#include <linux/delay.h>
++#include <linux/input.h>
++#include <linux/irqchip/irq-madera.h>
+ #include <linux/mfd/madera/core.h>
++#include <linux/mfd/madera/registers.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/workqueue.h>
++#include <sound/jack.h>
+ #include <sound/soc.h>
+ 
+ #include "../codecs/madera.h"
+@@ -22,9 +44,358 @@
+ #define SYSCLK_RATE	98304000
+ #define MCLK1_RATE	26000000
+ 
++/* mic bias levels of the vendor kernel: 1.5 V + 0.1 V * n */
++#define MICBIAS1_LVL	3	/* 1.8 V, the digital mics */
++#define MICBIAS2_LVL	13	/* 2.8 V, the headset mic */
++
++/* mic detect setup of the vendor device tree (cirrus,accdet) */
++#define MICD_CLAMP_MODE		0x8	/* clamp unless JD1 and JD2 see a plug */
++#define MICD_BIAS_SRC		4	/* MICBIAS2A */
++#define MICD_BIAS_STARTTIME	1
++#define MICD_RATE		7
++#define MICD_GND		1
++#define GPSW1_MODE		3
++#define JACK_INIT_DELAY_MS	30
++#define MICD_DEBOUNCE_MS	300
++#define MICD_TIMEOUT_MS		1000
++#define MICD_MIC_MIN_OHM	1258
++
++#define JACK_BUTTONS	(SND_JACK_BTN_0 | SND_JACK_BTN_1 | SND_JACK_BTN_2 | \
++			 SND_JACK_BTN_3)
++
++/* MICDET_ADCVAL / MICD level index -> ohms */
++static const int dream_micd_levels[] = {
++	3, 6, 8, 11, 13, 16, 18, 21, 23, 26, 28, 31, 34, 36, 39, 41, 44, 46,
++	49, 52, 54, 57, 60, 62, 65, 67, 70, 73, 75, 78, 81, 83, 89, 94, 100,
++	105, 111, 116, 122, 127, 139, 150, 161, 173, 186, 196, 209, 220, 245,
++	270, 295, 321, 348, 375, 402, 430, 489, 550, 614, 681, 752, 903, 1071,
++	1257, 30000,
++};
++
++/* the headset buttons, upper limits as in the vendor device tree */
++static const struct {
++	int max_ohm;
++	enum snd_jack_types btn;
++	int key;
++} dream_buttons[] = {
++	{ 116, SND_JACK_BTN_0, KEY_PLAYPAUSE },
++	{ 173, SND_JACK_BTN_1, KEY_VOICECOMMAND },
++	{ 321, SND_JACK_BTN_2, KEY_VOLUMEUP },
++	{ 752, SND_JACK_BTN_3, KEY_VOLUMEDOWN },
++};
++
++enum dream_jack_state {
++	JACK_OUT,
++	JACK_DETECTING,	/* mic detect in ADC mode */
++	JACK_HEADPHONE,
++	JACK_HEADSET,	/* mic detect in level mode, for the buttons */
++};
++
++struct dream_priv {
++	struct snd_soc_card *card;
++	struct snd_soc_component *codec;
++	struct madera *madera;
++	struct snd_soc_jack jack;
++	struct mutex lock;
++	enum dream_jack_state state;
++	struct delayed_work micd_work;
++	struct delayed_work timeout_work;
++	bool irqs;
++};
++
++static void dream_jack_switch_output(struct dream_priv *priv, bool plugged);
++
++static void dream_micd_start(struct dream_priv *priv, bool adc)
++{
++	struct snd_soc_dapm_context *dapm =
++		snd_soc_component_to_dapm(priv->codec);
++	struct regmap *regmap = priv->madera->regmap;
++
++	regmap_update_bits(regmap, MADERA_MICD_CLAMP_CONTROL,
++			   MADERA_MICD_CLAMP_OVD_MASK, 0);
++	regmap_update_bits(regmap, MADERA_MIC_DETECT_1_CONTROL_0,
++			   MADERA_MICD1_ADC_MODE_MASK,
++			   adc ? MADERA_MICD1_ADC_MODE_MASK : 0);
++	snd_soc_dapm_force_enable_pin(dapm, "MICBIAS2A");
++	snd_soc_dapm_sync(dapm);
++	regmap_update_bits(regmap, MADERA_MIC_DETECT_1_CONTROL_1,
++			   MADERA_MICD_ENA, MADERA_MICD_ENA);
++}
++
++static void dream_micd_stop(struct dream_priv *priv)
++{
++	struct snd_soc_dapm_context *dapm =
++		snd_soc_component_to_dapm(priv->codec);
++	struct regmap *regmap = priv->madera->regmap;
++
++	regmap_update_bits(regmap, MADERA_MIC_DETECT_1_CONTROL_1,
++			   MADERA_MICD_ENA, 0);
++	snd_soc_dapm_disable_pin(dapm, "MICBIAS2A");
++	snd_soc_dapm_sync(dapm);
++	regmap_update_bits(regmap, MADERA_MICD_CLAMP_CONTROL,
++			   MADERA_MICD_CLAMP_OVD_MASK, MADERA_MICD_CLAMP_OVD);
++}
++
++/* the ADC result of a mic detect measurement, in ohms */
++static int dream_micd_adc_read(struct dream_priv *priv)
++{
++	struct regmap *regmap = priv->madera->regmap;
++	unsigned int val;
++	int ret;
++
++	/* MICD must be off to read the ADC value */
++	regmap_update_bits(regmap, MADERA_MIC_DETECT_1_CONTROL_1,
++			   MADERA_MICD_ENA, 0);
++	ret = regmap_read(regmap, MADERA_MIC_DETECT_1_CONTROL_4, &val);
++	if (ret)
++		return ret;
++
++	val &= MADERA_MICDET_ADCVAL_MASK;
++	return val < ARRAY_SIZE(dream_micd_levels) ? dream_micd_levels[val] :
++						     INT_MAX;
++}
++
++/* the button pressed, an index into dream_buttons, or -1 for none */
++static int dream_micd_button(struct dream_priv *priv)
++{
++	unsigned int val = 0;
++	int i, lvl;
++
++	for (i = 0; i < 10; i++) {
++		if (regmap_read(priv->madera->regmap,
++				MADERA_MIC_DETECT_1_CONTROL_3, &val))
++			return -1;
++		if (!(val & MADERA_MICD_VALID))
++			return -1;
++		if (val & MADERA_MICD_LVL_MASK)
++			break;
++	}
++	if (!(val & MADERA_MICD_STS) || !(val & MADERA_MICD_LVL_MASK))
++		return -1;
++
++	lvl = ffs((val & MADERA_MICD_LVL_MASK) >> MADERA_MICD_LVL_SHIFT) - 1;
++	return lvl < ARRAY_SIZE(dream_buttons) ? lvl : -1;
++}
++
++static void dream_micd_work(struct work_struct *work)
++{
++	struct dream_priv *priv = container_of(work, struct dream_priv,
++					       micd_work.work);
++	int ohm, btn;
++
++	mutex_lock(&priv->lock);
++	switch (priv->state) {
++	case JACK_DETECTING:
++		cancel_delayed_work(&priv->timeout_work);
++		ohm = dream_micd_adc_read(priv);
++		if (ohm < 0)
++			break;
++		dev_dbg(priv->card->dev, "mic detect: %d ohms\n", ohm);
++		if (ohm >= MICD_MIC_MIN_OHM) {
++			priv->state = JACK_HEADSET;
++			snd_soc_jack_report(&priv->jack, SND_JACK_HEADSET,
++					    SND_JACK_HEADSET | JACK_BUTTONS);
++			dream_micd_start(priv, false);
++		} else {
++			priv->state = JACK_HEADPHONE;
++			dream_micd_stop(priv);
++			snd_soc_jack_report(&priv->jack, SND_JACK_HEADPHONE,
++					    SND_JACK_HEADSET | JACK_BUTTONS);
++		}
++		break;
++	case JACK_HEADSET:
++		btn = dream_micd_button(priv);
++		snd_soc_jack_report(&priv->jack,
++				    btn < 0 ? 0 : dream_buttons[btn].btn,
++				    JACK_BUTTONS);
++		break;
++	default:
++		break;
++	}
++	mutex_unlock(&priv->lock);
++}
++
++/* no mic detect result in time: headphones */
++static void dream_micd_timeout(struct work_struct *work)
++{
++	struct dream_priv *priv = container_of(work, struct dream_priv,
++					       timeout_work.work);
++
++	mutex_lock(&priv->lock);
++	if (priv->state == JACK_DETECTING) {
++		priv->state = JACK_HEADPHONE;
++		dream_micd_stop(priv);
++		snd_soc_jack_report(&priv->jack, SND_JACK_HEADPHONE,
++				    SND_JACK_HEADSET | JACK_BUTTONS);
++	}
++	mutex_unlock(&priv->lock);
++}
++
++static irqreturn_t dream_micdet_irq(int irq, void *data)
++{
++	struct dream_priv *priv = data;
++
++	mod_delayed_work(system_dfl_wq, &priv->micd_work,
++			 msecs_to_jiffies(priv->state == JACK_DETECTING ?
++					  MICD_DEBOUNCE_MS : 0));
++	return IRQ_HANDLED;
++}
++
++static void dream_jack_check(struct dream_priv *priv)
++{
++	unsigned int val;
++	bool present;
++
++	if (regmap_read(priv->madera->regmap, MADERA_IRQ1_RAW_STATUS_7, &val))
++		return;
++	/* the clamp is on while no plug is in */
++	present = !(val & MADERA_MICD_CLAMP_RISE_STS1);
++
++	mutex_lock(&priv->lock);
++	if (present == (priv->state != JACK_OUT)) {
++		mutex_unlock(&priv->lock);
++		return;
++	}
++
++	if (present) {
++		dev_dbg(priv->card->dev, "jack inserted\n");
++		priv->state = JACK_DETECTING;
++		msleep(JACK_INIT_DELAY_MS);
++		dream_micd_start(priv, true);
++		queue_delayed_work(system_dfl_wq, &priv->timeout_work,
++				   msecs_to_jiffies(MICD_TIMEOUT_MS));
++	} else {
++		dev_dbg(priv->card->dev, "jack removed\n");
++		if (priv->state != JACK_HEADPHONE)
++			dream_micd_stop(priv);
++		priv->state = JACK_OUT;
++		snd_soc_jack_report(&priv->jack, 0,
++				    SND_JACK_HEADSET | JACK_BUTTONS);
++	}
++	mutex_unlock(&priv->lock);
++
++	dream_jack_switch_output(priv, present);
++}
++
++static irqreturn_t dream_jackdet_irq(int irq, void *data)
++{
++	dream_jack_check(data);
++	return IRQ_HANDLED;
++}
++
++static void dream_jack_free_irqs(struct dream_priv *priv)
++{
++	if (!priv->irqs)
++		return;
++	madera_free_irq(priv->madera, MADERA_IRQ_MICD_CLAMP_FALL, priv);
++	madera_free_irq(priv->madera, MADERA_IRQ_MICD_CLAMP_RISE, priv);
++	madera_free_irq(priv->madera, MADERA_IRQ_MICDET1, priv);
++	priv->irqs = false;
++	cancel_delayed_work_sync(&priv->micd_work);
++	cancel_delayed_work_sync(&priv->timeout_work);
++}
++
++static int dream_jack_init(struct dream_priv *priv)
++{
++	struct snd_soc_card *card = priv->card;
++	struct madera *madera = priv->madera;
++	struct regmap *regmap = madera->regmap;
++	int i, j, ret;
++
++	/* no DAPM pins: the "Output" control owns the output pins */
++	ret = snd_soc_card_jack_new_pins(card, "Headset", SND_JACK_HEADSET |
++					 JACK_BUTTONS, &priv->jack, NULL, 0);
++	if (ret)
++		return ret;
++	ret = snd_jack_add_new_kctl(priv->jack.jack, "Headphone",
++				    SND_JACK_HEADPHONE);
++	if (ret)
++		return ret;
++	ret = snd_jack_add_new_kctl(priv->jack.jack, "Headset Mic",
++				    SND_JACK_MICROPHONE);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(dream_buttons); i++)
++		snd_jack_set_key(priv->jack.jack, dream_buttons[i].btn,
++				 dream_buttons[i].key);
++
++	regmap_update_bits(regmap, MADERA_GP_SWITCH_1, MADERA_SW1_MODE_MASK,
++			   GPSW1_MODE);
++
++	/* mic detect: sense MICDET1, ground and bias as the vendor sets them */
++	regmap_update_bits(regmap, MADERA_MIC_DETECT_1_CONTROL_0,
++			   MADERA_MICD1_SENSE_MASK | MADERA_MICD1_GND_MASK,
++			   MICD_GND);
++	regmap_update_bits(regmap, MADERA_HEADPHONE_DETECT_0,
++			   MADERA_HPD_GND_SEL_MASK, MICD_GND);
++	regmap_update_bits(regmap, MADERA_OUTPUT_PATH_CONFIG_2,
++			   MADERA_HP1_GND_SEL_MASK, MICD_GND);
++	regmap_update_bits(regmap, MADERA_MIC_DETECT_1_CONTROL_1,
++			   MADERA_MICD_BIAS_STARTTIME_MASK |
++			   MADERA_MICD_RATE_MASK | MADERA_MICD_BIAS_SRC_MASK |
++			   MADERA_MICD_DBTIME_MASK | MADERA_MICD_ENA,
++			   MICD_BIAS_STARTTIME << MADERA_MICD_BIAS_STARTTIME_SHIFT |
++			   MICD_RATE << MADERA_MICD_RATE_SHIFT |
++			   MICD_BIAS_SRC << MADERA_MICD_BIAS_SRC_SHIFT |
++			   MADERA_MICD_DBTIME);
++
++	/* the button thresholds, two 6 bit levels per register */
++	regmap_update_bits(regmap, MADERA_MIC_DETECT_1_CONTROL_2,
++			   MADERA_MICD_LVL_SEL_MASK, 0x80);
++	for (i = 0; i < 8; i++) {
++		unsigned int lvl = 0x3f;
++
++		if (i < ARRAY_SIZE(dream_buttons)) {
++			for (j = 0; j < ARRAY_SIZE(dream_micd_levels) - 1; j++)
++				if (dream_micd_levels[j] >=
++				    dream_buttons[i].max_ohm)
++					break;
++			lvl = j;
++			regmap_update_bits(regmap,
++					   MADERA_MIC_DETECT_1_CONTROL_2,
++					   BIT(i), BIT(i));
++		}
++		regmap_update_bits(regmap, MADERA_MIC_DETECT_1_LEVEL_4 - i / 2,
++				   i % 2 ? 0x3f : 0x3f00,
++				   i % 2 ? lvl : lvl << 8);
++	}
++
++	/* jack detection through the clamp */
++	regmap_update_bits(regmap, MADERA_MICD_CLAMP_CONTROL,
++			   MADERA_MICD_CLAMP_MODE_MASK, MICD_CLAMP_MODE);
++	regmap_update_bits(regmap, MADERA_INTERRUPT_DEBOUNCE_7,
++			   MADERA_MICD_CLAMP_DB | MADERA_JD1_DB | MADERA_JD2_DB,
++			   MADERA_MICD_CLAMP_DB | MADERA_JD1_DB | MADERA_JD2_DB);
++	regmap_update_bits(regmap, MADERA_JACK_DETECT_ANALOGUE,
++			   MADERA_JD1_ENA | MADERA_JD2_ENA,
++			   MADERA_JD1_ENA | MADERA_JD2_ENA);
++
++	ret = madera_request_irq(madera, MADERA_IRQ_MICDET1, "MICDET",
++				 dream_micdet_irq, priv);
++	if (ret)
++		return ret;
++	ret = madera_request_irq(madera, MADERA_IRQ_MICD_CLAMP_RISE,
++				 "JACKDET rise", dream_jackdet_irq, priv);
++	if (ret)
++		goto err_micdet;
++	ret = madera_request_irq(madera, MADERA_IRQ_MICD_CLAMP_FALL,
++				 "JACKDET fall", dream_jackdet_irq, priv);
++	if (ret)
++		goto err_rise;
++	priv->irqs = true;
++	return 0;
++
++err_rise:
++	madera_free_irq(madera, MADERA_IRQ_MICD_CLAMP_RISE, priv);
++err_micdet:
++	madera_free_irq(madera, MADERA_IRQ_MICDET1, priv);
++	return ret;
++}
++
+ static int dream_init(struct snd_soc_pcm_runtime *rtd)
+ {
+ 	struct snd_soc_component *codec = snd_soc_rtd_to_codec(rtd, 0)->component;
++	struct dream_priv *priv = snd_soc_card_get_drvdata(rtd->card);
+ 	int ret;
+ 
+ 	ret = snd_soc_component_set_pll(codec, MADERA_FLL1_REFCLK,
+@@ -39,8 +410,37 @@ static int dream_init(struct snd_soc_pcm_runtime *rtd)
+ 	if (ret)
+ 		return ret;
+ 
+-	return snd_soc_dai_set_sysclk(snd_soc_rtd_to_codec(rtd, 0),
+-				      MADERA_CLK_SYSCLK_1, 0, 0);
++	/* IN2 carries the second digital mic ("IN2 Mode", before DAPM reads it) */
++	ret = snd_soc_component_update_bits(codec, MADERA_IN2L_CONTROL,
++					    MADERA_IN2_MODE_MASK,
++					    1 << MADERA_IN2_MODE_SHIFT);
++	if (ret < 0)
++		return ret;
++
++	ret = snd_soc_component_update_bits(codec, MADERA_MIC_BIAS_CTRL_1,
++					    MADERA_MICB1_LVL_MASK,
++					    MICBIAS1_LVL << MADERA_MICB1_LVL_SHIFT);
++	if (ret < 0)
++		return ret;
++	ret = snd_soc_component_update_bits(codec, MADERA_MIC_BIAS_CTRL_2,
++					    MADERA_MICB1_LVL_MASK,
++					    MICBIAS2_LVL << MADERA_MICB1_LVL_SHIFT);
++	if (ret < 0)
++		return ret;
++
++	ret = snd_soc_dai_set_sysclk(snd_soc_rtd_to_codec(rtd, 0),
++				     MADERA_CLK_SYSCLK_1, 0, 0);
++	if (ret)
++		return ret;
++
++	priv->codec = codec;
++	priv->madera = dev_get_drvdata(codec->dev->parent);
++	return dream_jack_init(priv);
++}
++
++static void dream_exit(struct snd_soc_pcm_runtime *rtd)
++{
++	dream_jack_free_irqs(snd_soc_card_get_drvdata(rtd->card));
+ }
+ 
+ SND_SOC_DAILINK_DEFS(uaif,
+@@ -51,12 +451,12 @@ SND_SOC_DAILINK_DEFS(uaif,
+ 
+ static struct snd_soc_dai_link dream_dai[] = {
+ 	{
+-		.name		= "Playback",
+-		.stream_name	= "Playback",
++		.name		= "UAIF0",
++		.stream_name	= "UAIF0",
+ 		.dai_fmt	= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
+ 				  SND_SOC_DAIFMT_CBC_CFC,
+ 		.init		= dream_init,
+-		.playback_only	= 1,
++		.exit		= dream_exit,
+ 		SND_SOC_DAILINK_REG(uaif),
+ 	},
+ };
+@@ -64,35 +464,62 @@ static struct snd_soc_dai_link dream_dai[] = {
+ static const struct snd_soc_dapm_widget dream_widgets[] = {
+ 	SND_SOC_DAPM_HP("Headphone", NULL),
+ 	SND_SOC_DAPM_SPK("Speaker", NULL),
++	SND_SOC_DAPM_SPK("Earpiece", NULL),
++	SND_SOC_DAPM_MIC("Main Mic", NULL),
++	SND_SOC_DAPM_MIC("Sub Mic", NULL),
++	SND_SOC_DAPM_MIC("Headset Mic", NULL),
+ };
+ 
+ static const struct snd_soc_dapm_route dream_routes[] = {
+ 	{ "Headphone", NULL, "HPOUT2L" },
+ 	{ "Headphone", NULL, "HPOUT2R" },
+ 	{ "Speaker", NULL, "SPK" },
++	/* OUT3, its "OUT3 Demux" set to HPOUT4 */
++	{ "Earpiece", NULL, "HPOUT4L" },
++	{ "Earpiece", NULL, "HPOUT4R" },
++
++	/* IN3 takes its DMIC data from the IN1AR pins */
++	{ "IN1ARN", NULL, "Main Mic" },
++	{ "IN1ARP", NULL, "Main Mic" },
++	{ "Main Mic", NULL, "MICBIAS1A" },
++	{ "IN2ALN", NULL, "Sub Mic" },
++	{ "IN2ALP", NULL, "Sub Mic" },
++	{ "Sub Mic", NULL, "MICBIAS1B" },
++	{ "IN1BLN", NULL, "Headset Mic" },
++	{ "IN1BLP", NULL, "Headset Mic" },
++	{ "Headset Mic", NULL, "MICBIAS2A" },
+ };
+ 
+-static const char * const dream_outputs[] = { "Headphones", "Speaker" };
+-static SOC_ENUM_SINGLE_EXT_DECL(dream_output_enum, dream_outputs);
+-static enum abox_output dream_output = ABOX_OUTPUT_UAIF4;
++/* the outputs, in the order of the "Output" control */
++static const struct {
++	const char *pin;
++	enum abox_output uaif;
++} dream_outputs[] = {
++	{ "Headphone", ABOX_OUTPUT_UAIF0 },
++	{ "Speaker", ABOX_OUTPUT_UAIF4 },
++	{ "Earpiece", ABOX_OUTPUT_UAIF0 },
++};
++static const char * const dream_output_names[] = {
++	"Headphones", "Speaker", "Earpiece"
++};
++static_assert(ARRAY_SIZE(dream_outputs) == ARRAY_SIZE(dream_output_names));
++static SOC_ENUM_SINGLE_EXT_DECL(dream_output_enum, dream_output_names);
++static unsigned int dream_output = 1;	/* Speaker */
+ 
+-static void dream_set_output(struct snd_soc_card *card,
+-				 enum abox_output output)
++static void dream_set_output(struct snd_soc_card *card, unsigned int item)
+ {
+ 	struct snd_soc_pcm_runtime *rtd =
+ 		snd_soc_get_pcm_runtime(card, &card->dai_link[0]);
+ 	struct snd_soc_dapm_context *dapm = snd_soc_card_to_dapm(card);
+-	bool spk = output == ABOX_OUTPUT_UAIF4;
++	int i;
+ 
+-	dream_output = output;
+-	exynos8895_abox_set_output(snd_soc_rtd_to_cpu(rtd, 0), output);
+-	if (spk) {
+-		snd_soc_dapm_disable_pin(dapm, "Headphone");
+-		snd_soc_dapm_enable_pin(dapm, "Speaker");
+-	} else {
+-		snd_soc_dapm_disable_pin(dapm, "Speaker");
+-		snd_soc_dapm_enable_pin(dapm, "Headphone");
+-	}
++	dream_output = item;
++	exynos8895_abox_set_output(snd_soc_rtd_to_cpu(rtd, 0),
++				   dream_outputs[item].uaif);
++	for (i = 0; i < ARRAY_SIZE(dream_outputs); i++)
++		if (i != item)
++			snd_soc_dapm_disable_pin(dapm, dream_outputs[i].pin);
++	snd_soc_dapm_enable_pin(dapm, dream_outputs[item].pin);
+ 	snd_soc_dapm_sync(dapm);
+ }
+ 
+@@ -109,7 +536,7 @@ static int dream_output_put(struct snd_kcontrol *kcontrol,
+ 	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+ 	unsigned int item = ucontrol->value.enumerated.item[0];
+ 
+-	if (item >= ARRAY_SIZE(dream_outputs))
++	if (item >= ARRAY_SIZE(dream_output_names))
+ 		return -EINVAL;
+ 	if (item == dream_output)
+ 		return 0;
+@@ -123,9 +550,28 @@ static const struct snd_kcontrol_new dream_controls[] = {
+ 		     dream_output_get, dream_output_put),
+ };
+ 
++/* the jack switches between the speaker and the headphones */
++static void dream_jack_switch_output(struct dream_priv *priv, bool plugged)
++{
++	struct snd_soc_card *card = priv->card;
++	unsigned int from = plugged ? 1 : 0, to = plugged ? 0 : 1;
++	struct snd_kcontrol *kctl;
++
++	if (dream_output != from)
++		return;
++	dream_set_output(card, to);
++	kctl = snd_soc_card_get_kcontrol(card, "Output");
++	if (kctl)
++		snd_ctl_notify(card->snd_card, SNDRV_CTL_EVENT_MASK_VALUE,
++			       &kctl->id);
++}
++
+ static int dream_late_probe(struct snd_soc_card *card)
+ {
++	struct dream_priv *priv = snd_soc_card_get_drvdata(card);
++
+ 	dream_set_output(card, dream_output);
++	dream_jack_check(priv);
+ 	return 0;
+ }
+ 
+@@ -149,6 +595,7 @@ static int dream_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct snd_soc_dai_link *link = &dream_dai[0];
+ 	struct snd_soc_card *card = &dream_card;
++	struct dream_priv *priv;
+ 
+ 	link->cpus->of_node = of_parse_phandle(dev->of_node, "samsung,cpu", 0);
+ 	link->codecs[0].of_node = of_parse_phandle(dev->of_node, "samsung,codec", 0);
+@@ -159,6 +606,15 @@ static int dream_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, -EINVAL, "missing cpu or codecs\n");
+ 	link->platforms->of_node = link->cpus->of_node;
+ 
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++	priv->card = card;
++	mutex_init(&priv->lock);
++	INIT_DELAYED_WORK(&priv->micd_work, dream_micd_work);
++	INIT_DELAYED_WORK(&priv->timeout_work, dream_micd_timeout);
++	snd_soc_card_set_drvdata(card, priv);
++
+ 	card->dev = dev;
+ 	return devm_snd_soc_register_card(dev, card);
+ }
+@@ -178,5 +634,5 @@ static struct platform_driver dream_driver = {
+ };
+ module_platform_driver(dream_driver);
+ 
+-MODULE_DESCRIPTION("Galaxy S8+ sound card");
++MODULE_DESCRIPTION("Galaxy S8, S8+ and Note 8 sound card");
+ MODULE_LICENSE("GPL");

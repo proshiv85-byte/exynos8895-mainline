@@ -1,7 +1,7 @@
 #!/usr/bin/openrc-run
 # ARMtix audio: CS47L93 (madera) + Samsung ABOX DSP + MAX98506 speaker amp.
 # Firmware (/vendor/firmware/calliope_*.bin …) is fed by armtix-fwload.
-description="Audio routing (headphones, loudspeaker)"
+description="Audio routing (headphones, loudspeaker, earpiece, mics)"
 
 depend() {
 	need armtix-fwload
@@ -11,18 +11,29 @@ depend() {
 start() {
 	ebegin "Setting up audio routing"
 	# mainline kernel (not Samsung's 4.4): card "dream" (ABOX UAIF0 ->
-	# CS47L93 AIF1 for the headphones, UAIF4 -> MAX98506 for the speaker);
-	# start on the headphones
+	# CS47L93 AIF1 for the headphones, the earpiece and the mics, UAIF4 ->
+	# MAX98506 for the speaker). The card picks headphones or speaker from
+	# the jack, the "Output" control overrides it. The earpiece is
+	# OUT3 in mono on HPOUT4, both channels at -6 dB so their sum can't
+	# clip. Recording uses the main mic (IN3L); IN2L is the second mic,
+	# IN1L the headset mic.
 	case $(uname -r) in 4.4.*) ;; *)
 		for i in $(seq 1 30); do
 			[ -e /proc/asound/dream ] && break
 			sleep 0.5
 		done
 		c="amixer -c dream -q cset"
-		$c name="Output" Headphones &&
 		$c name="HPOUT2 Digital Switch" on &&
 		$c name="HPOUT2L Input 1" AIF1RX1 &&
-		$c name="HPOUT2R Input 1" AIF1RX2
+		$c name="HPOUT2R Input 1" AIF1RX2 &&
+		$c name="HPOUT3 Digital Switch" on &&
+		$c name="HPOUT3L Input 1" AIF1RX1 &&
+		$c name="HPOUT3L Input 2" AIF1RX2 &&
+		$c name="HPOUT3L Input 1 Volume" 26 &&
+		$c name="HPOUT3L Input 2 Volume" 26 &&
+		$c name="OUT3 Demux" HPOUT4 &&
+		$c name="AIF1TX1 Input 1" IN3L &&
+		$c name="AIF1TX2 Input 1" IN3L
 		eend $?
 		return ;;
 	esac
