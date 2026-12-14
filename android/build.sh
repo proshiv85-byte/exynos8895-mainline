@@ -26,9 +26,9 @@ M="make -C linux O=$B ARCH=arm64 CROSS_COMPILE=$CROSS LOCALVERSION= -j$(nproc)"
 # kernel: the ARMtix config plus the Android fragment, built into build-android/
 sed "s|@FIRMWARE_DIR@|$TOP/out/firmware|" android/kernel.fragment > "$B/android.fragment"
 echo "CONFIG_INITRAMFS_SOURCE=\"$TOP/initramfs/list.txt\"" > "$B/local.fragment"
-if [ ! -f "$B/.config" ] || [ -n "$(find android/kernel.fragment config/dream2lte.fragment -newer "$B/.config")" ]; then
+if [ ! -f "$B/.config" ] || [ -n "$(find android/kernel.fragment config/exynos8895.fragment -newer "$B/.config")" ]; then
 	$M defconfig >/dev/null
-	linux/scripts/kconfig/merge_config.sh -m -O "$B" "$B/.config" config/dream2lte.fragment \
+	linux/scripts/kconfig/merge_config.sh -m -O "$B" "$B/.config" config/exynos8895.fragment \
 		"$B/local.fragment" "$B/android.fragment" >/dev/null
 	$M olddefconfig >/dev/null
 fi

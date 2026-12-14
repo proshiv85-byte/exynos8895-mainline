@@ -1,4 +1,4 @@
-# Android on mainline: options on top of config/dream2lte.fragment (see
+# Android on mainline: options on top of config/exynos8895.fragment (see
 # android/README.md). The cmdline is built in (CMDLINE_FORCE); androidboot.*
 # replace what S-Boot would pass. @FIRMWARE_DIR@ is filled in by build.sh.
 CONFIG_CMDLINE="console=tty0 loglevel=7 panic=10 pstore.compress=none clk_ignore_unused pd_ignore_unused printk.devkmsg=on androidboot.hardware=samsungexynos8895 androidboot.selinux=permissive androidboot.boot_devices=soc@0/11120000.ufshc androidboot.serialno=mainline0001 androidboot.init_rc=/metadata/mainline/init.rc androidboot.vbmeta.device_state=unlocked androidboot.verifiedbootstate=orange log_buf_len=4M"
