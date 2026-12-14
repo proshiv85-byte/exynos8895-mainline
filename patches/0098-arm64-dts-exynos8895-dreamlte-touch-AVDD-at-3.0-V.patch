@@ -1,0 +1,29 @@
+From 97dc67eeba0f8e3bba4bf8493e9e99daab9263ee Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 13 Dec 2026 21:01:12 +0000
+Subject: [PATCH 098/103] arm64: dts: exynos8895-dreamlte: touch AVDD at 3.0 V
+
+The common DT sets tsp_avdd (LDO35) to the S8+'s 3.3 V; Samsung's dreamlte
+DT runs the S8's touch controller at 3.0 V. On one boot of four the S6SY761
+still didn't report boot complete after its power cycle; match the vendor
+voltage.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index 5b96075b1..639140216 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -73,3 +73,9 @@ &shub {
+ 		0xaa 0xd3 0x37 0x29 0x1a 0xd0 0x7e 0xff 0xd1 0x00 0x55
+ 		0x2d 0x9a 0xbe 0xfd 0x51 0x4e 0x09 0x80 0xb3>;
+ };
++
++/* Samsung's dreamlte DT runs the touch controller at 3.0 V (the S8+ at 3.3 V) */
++&tsp_avdd {
++	regulator-min-microvolt = <3000000>;
++	regulator-max-microvolt = <3000000>;
++};

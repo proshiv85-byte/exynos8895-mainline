@@ -1,0 +1,97 @@
+From 8e92e1cbbcdc3e95ea4d19cad6b9a9c0bd431dc0 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 14 Dec 2026 11:15:09 +0000
+Subject: [PATCH 100/103] Input: s6sy761 - wait for the application, log why
+ probe fails
+
+The controller reports boot complete from its boot loader as well. When
+it had just been powered up (on the Galaxy S8 the other possible touch
+controller's driver switches the shared supplies on to look for its
+chip), the first event read could already show boot complete while the
+boot status still read as boot loader: probe returned -ENODEV, which the
+driver core doesn't log, and touch was missing with nothing in the log.
+Binding the driver again later worked.
+
+Poll the boot status for up to a second, as the vendor driver waits for
+the controller to be ready, and say which step failed on every error
+path of the power-on and hardware set-up.
+
+Tested on a Galaxy S8 (SM-G950F): touch came up on 16 of 16 boots, one
+of them with boot complete already at the first read (the case that
+failed silently once before).
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/input/touchscreen/s6sy761.c | 35 ++++++++++++++++++++++-------
+ 1 file changed, 27 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+index 34034ba85..2e6d2be1d 100644
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -298,8 +298,10 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ 
+ 	ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
+ 				    sdata->regulators);
+-	if (ret)
++	if (ret) {
++		dev_err(&sdata->client->dev, "enabling the supplies failed: %d\n", ret);
+ 		return ret;
++	}
+ 
+ again:
+ 	msleep(140);
+@@ -358,20 +360,35 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ 		return ret < 0 ? ret : -ENODEV;
+ 	}
+ 
+-	ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS);
+-	if (ret < 0)
++	/*
++	 * The controller reports boot complete from its boot loader too,
++	 * before it has started the application: give it up to a second.
++	 * It might also be stuck in the boot loader.
++	 */
++	for (tries = 0; tries < 50; tries++) {
++		ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS);
++		if (ret == S6SY761_BS_APPLICATION)
++			break;
++		msleep(20);
++	}
++	if (ret < 0) {
++		dev_err(&sdata->client->dev, "reading boot status failed: %d\n", ret);
+ 		return ret;
+-
+-	/* for some reasons the device might be stuck in the bootloader */
+-	if (ret != S6SY761_BS_APPLICATION)
++	}
++	if (ret != S6SY761_BS_APPLICATION) {
++		dev_err(&sdata->client->dev, "not running its application (boot status 0x%02x)\n",
++			ret);
+ 		return -ENODEV;
++	}
+ 
+ 	/* enable touch functionality */
+ 	ret = i2c_smbus_write_word_data(sdata->client,
+ 					S6SY761_TOUCH_FUNCTION,
+ 					S6SY761_MASK_TOUCH);
+-	if (ret)
++	if (ret) {
++		dev_err(&sdata->client->dev, "enabling touch failed: %d\n", ret);
+ 		return ret;
++	}
+ 
+ 	return 0;
+ }
+@@ -414,8 +431,10 @@ static int s6sy761_hw_init(struct s6sy761_data *sdata,
+ 					    S6SY761_PANEL_INFO,
+ 					    S6SY761_PANEL_ID_SIZE,
+ 					    buffer);
+-	if (ret < 0)
++	if (ret < 0) {
++		dev_err(&sdata->client->dev, "reading panel info failed: %d\n", ret);
+ 		return ret;
++	}
+ 
+ 	*max_x = get_unaligned_be16(buffer);
+ 	*max_y = get_unaligned_be16(buffer + 2);

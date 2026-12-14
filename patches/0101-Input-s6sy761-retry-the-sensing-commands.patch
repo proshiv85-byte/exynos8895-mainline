@@ -1,0 +1,88 @@
+From 7e5353d93bd0d3d2bdc94ac83b86118206d81c90 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 14 Dec 2026 11:35:41 +0000
+Subject: [PATCH 101/103] Input: s6sy761 - retry the sensing commands
+
+The controller sometimes doesn't acknowledge a command, most often in
+the first seconds after it has booted (the vendor driver retries every
+I2C transfer). On the Galaxy S8, SENSE_ON then failed with -ENXIO when
+the compositor opened the device at boot, the open failed, KWin didn't
+try again ("Failed to open /dev/input/event3 device (No such device or
+address)") and touch was gone for the session. SENSE_OFF failed the same
+way on about half of all boots ("failed to turn off sensing").
+
+Send SENSE_ON and SENSE_OFF up to five times, 10 ms apart, on open,
+close and resume.
+
+Tested on a Galaxy S8 (SM-G950F): on 8 of 8 boots KWin opened the
+touchscreen; 6 of them needed a second (once a third) try for at least
+one command.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/input/touchscreen/s6sy761.c | 35 ++++++++++++++++++++++-------
+ 1 file changed, 27 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+index 2e6d2be1d..7f0d6fccd 100644
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -255,21 +255,42 @@ static irqreturn_t s6sy761_irq_handler(int irq, void *dev)
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * The controller sometimes doesn't acknowledge a command, most often in
++ * the first seconds after it has booted; the vendor driver retries every
++ * transfer. A failed SENSE_ON fails the open, and the compositor doesn't
++ * try again: touch is gone until the device is opened anew.
++ */
++static int s6sy761_command(struct s6sy761_data *sdata, u8 cmd)
++{
++	int ret, tries;
++
++	for (tries = 0; tries < 5; tries++) {
++		ret = i2c_smbus_write_byte(sdata->client, cmd);
++		if (!ret)
++			break;
++		usleep_range(10000, 11000);
++	}
++	if (ret)
++		dev_err(&sdata->client->dev, "command 0x%02x failed: %d\n", cmd, ret);
++	else if (tries)
++		dev_dbg(&sdata->client->dev, "command 0x%02x took %d tries\n", cmd, tries + 1);
++
++	return ret;
++}
++
+ static int s6sy761_input_open(struct input_dev *dev)
+ {
+ 	struct s6sy761_data *sdata = input_get_drvdata(dev);
+ 
+-	return i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
++	return s6sy761_command(sdata, S6SY761_SENSE_ON);
+ }
+ 
+ static void s6sy761_input_close(struct input_dev *dev)
+ {
+ 	struct s6sy761_data *sdata = input_get_drvdata(dev);
+-	int ret;
+ 
+-	ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_OFF);
+-	if (ret)
+-		dev_err(&sdata->client->dev, "failed to turn off sensing\n");
++	s6sy761_command(sdata, S6SY761_SENSE_OFF);
+ }
+ 
+ static ssize_t s6sy761_sysfs_devid(struct device *dev,
+@@ -596,9 +617,7 @@ static int s6sy761_resume(struct device *dev)
+ 	if (!input_device_enabled(sdata->input))
+ 		return 0;
+ 
+-	err = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
+-
+-	return err;
++	return s6sy761_command(sdata, S6SY761_SENSE_ON);
+ }
+ 
+ static const struct dev_pm_ops s6sy761_pm_ops = {

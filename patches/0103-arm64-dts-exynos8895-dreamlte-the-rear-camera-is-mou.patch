@@ -1,0 +1,32 @@
+From 17a8632235c3682926e7fe6840d33442bd602fe9 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 13 Dec 2026 20:58:28 +0000
+Subject: [PATCH 103/103] arm64: dts: exynos8895-dreamlte: the rear camera is
+ mounted at 270 degrees
+
+The common DT gives the rear camera the S8+'s rotation of 90 degrees; on
+the S8 the image came out upside down in Plasma Mobile's camera
+(plasma-camera, libcamera) while the front camera, also at 90, was upright.
+The S8's rear sensor sits the other way round.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index 639140216..aefac2bbe 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -63,6 +63,11 @@ touchscreen@49 {
+ 	};
+ };
+ 
++/* the S8's rear sensor is mounted the other way round from the S8+'s */
++&rear_camera {
++	rotation = <270>;
++};
++
+ &shub {
+ 	pinctrl-0 = <&shub_host_req &shub_pwr_en &shub_mcu_req
+ 		     &shub_mcu_resp &shub_gps_en>;

@@ -1,0 +1,112 @@
+From 351caa1ab340e60e38e5fdbd19db51ed34884abf Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 13 Dec 2026 20:20:43 +0000
+Subject: [PATCH 096/103] Input: s6sy761 - power cycle if there is no
+ boot-complete event
+
+The bootloader leaves the touch supplies on (regulator-boot-on), so at
+probe the controller booted long ago and sends no boot-complete event:
+power_on() returned -ENODEV and touch failed on most boots of the Galaxy
+S8, while binding the driver again later always worked. Power-cycle the
+controller when the event is missing, then poll for it every 20 ms for up
+to a second, as the vendor driver's sec_ts_wait_for_ready() does (up to
+2 s): it was sometimes still booting at 140 ms. If a cycle still doesn't
+bring it up, try twice more with the supplies off longer (100, 300 and
+1000 ms in all), and log which cycle worked.
+
+Tested on a Galaxy S8 (SM-G950F): touch at boot on every boot since (the
+first cycle has always been enough so far).
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/input/touchscreen/s6sy761.c | 67 +++++++++++++++++++++++------
+ 1 file changed, 54 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+index 7cf99a567..34034ba85 100644
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -292,29 +292,70 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ {
+ 	u8 buffer[S6SY761_EVENT_SIZE];
+ 	u8 event;
+-	int ret;
++	static const unsigned int off_ms[] = { 100, 300, 1000 };
++	unsigned int cycled = 0;
++	int ret, tries;
+ 
+ 	ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
+ 				    sdata->regulators);
+ 	if (ret)
+ 		return ret;
+ 
++again:
+ 	msleep(140);
+ 
+-	/* double check whether the touch is functional */
+-	ret = i2c_smbus_read_i2c_block_data(sdata->client,
+-					    S6SY761_READ_ONE_EVENT,
+-					    S6SY761_EVENT_SIZE,
+-					    buffer);
+-	if (ret < 0)
+-		return ret;
+-
+-	event = (buffer[0] >> 2) & 0xf;
+-
+-	if ((event != S6SY761_EVENT_INFO &&
++	/*
++	 * Double check whether the touch is functional. The controller may
++	 * still be booting at 140 ms (an empty event queue reads as zeros):
++	 * poll for its boot-complete event as the vendor driver does
++	 * (sec_ts_wait_for_ready(), 20 ms steps), here for up to a second
++	 * after our power cycle. Before it the supplies were usually on
++	 * already, the controller booted long ago and no event will come.
++	 */
++	for (tries = 0; ; tries++) {
++		ret = i2c_smbus_read_i2c_block_data(sdata->client,
++						    S6SY761_READ_ONE_EVENT,
++						    S6SY761_EVENT_SIZE,
++						    buffer);
++		event = ret < 0 ? 0 : (buffer[0] >> 2) & 0xf;
++		if ((ret >= 0 && (event == S6SY761_EVENT_INFO ||
++				  event == S6SY761_EVENT_VENDOR_INFO) &&
++		     buffer[1] == S6SY761_INFO_BOOT_COMPLETE) ||
++		    tries >= (cycled ? 43 : 0))
++			break;
++		msleep(20);
++	}
++	if (cycled && ret >= 0 && buffer[1] == S6SY761_INFO_BOOT_COMPLETE &&
++	    (event == S6SY761_EVENT_INFO || event == S6SY761_EVENT_VENDOR_INFO))
++		dev_info(&sdata->client->dev,
++			 "boot complete %d ms after power cycle %u (%u ms off)\n",
++			 140 + tries * 20, cycled, off_ms[cycled - 1]);
++
++	if (ret < 0 ||
++	    (event != S6SY761_EVENT_INFO &&
+ 	     event != S6SY761_EVENT_VENDOR_INFO) ||
+ 	    buffer[1] != S6SY761_INFO_BOOT_COMPLETE) {
+-		return -ENODEV;
++		/*
++		 * No fresh "boot complete" event: the supplies were already on
++		 * (the bootloader leaves them enabled, regulator-boot-on), so
++		 * the controller booted long ago. Power-cycle it once.
++		 */
++		if (cycled < ARRAY_SIZE(off_ms)) {
++			dev_info(&sdata->client->dev,
++				 "no boot-complete event (ret %d, event 0x%x, info 0x%x), power cycling (%u ms off)\n",
++				 ret, event, ret < 0 ? 0 : buffer[1], off_ms[cycled]);
++			regulator_bulk_disable(ARRAY_SIZE(sdata->regulators),
++					       sdata->regulators);
++			msleep(off_ms[cycled]);
++			ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
++						    sdata->regulators);
++			if (ret)
++				return ret;
++			cycled++;
++			goto again;
++		}
++		dev_err(&sdata->client->dev, "controller did not report boot complete\n");
++		return ret < 0 ? ret : -ENODEV;
+ 	}
+ 
+ 	ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS);
