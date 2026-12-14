@@ -1,0 +1,128 @@
+From 095c8ac5b7bf875a1865a379277b1fd9a9b92050 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 14 Dec 2026 11:07:11 +0000
+Subject: [PATCH 099/100] Input: stmfts - check the controller is there before
+ requesting the interrupt
+
+The Galaxy S8 comes with either an S6SY761 or an STM FTS touch
+controller, and the device tree describes both on the same interrupt
+line. stmfts requested the line (not shareable: IRQF_NO_AUTOEN) before
+finding out whether its controller answers, then held it while it
+retried the system info read for up to half a second. When both drivers
+probed together, as they do once their shared supply appears, the
+S6SY761 found the line taken, failed with -EBUSY and was not tried
+again: no touch until the driver was bound by hand.
+
+Split stmfts_power_on() into powering up and checking the controller
+(stmfts_chip_on) and enabling the interrupt and configuring it
+(stmfts_start), and request the interrupt in between. Resume still
+does both. An absent controller now fails probe without touching the
+interrupt.
+
+Tested on a Galaxy S8 (SM-G950F) with an S6SY761: no -EBUSY in 21 boots
+(on the boot before the change touch had failed with it). One boot
+still had no touch, from a different cause: see the next patch.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/input/touchscreen/stmfts.c | 54 +++++++++++++++++++++++-------
+ 1 file changed, 42 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/input/touchscreen/stmfts.c b/drivers/input/touchscreen/stmfts.c
+index e98b4e106..991c9aef6 100644
+--- a/drivers/input/touchscreen/stmfts.c
++++ b/drivers/input/touchscreen/stmfts.c
+@@ -635,7 +635,8 @@ static int stmfts8_configure(struct stmfts_data *sdata)
+ 	return 0;
+ }
+ 
+-static int stmfts_power_on(struct stmfts_data *sdata)
++/* Power the controller up and check it answers; the interrupt stays as it is. */
++static int stmfts_chip_on(struct stmfts_data *sdata)
+ {
+ 	int err, retry;
+ 
+@@ -664,7 +665,15 @@ static int stmfts_power_on(struct stmfts_data *sdata)
+ 		msleep(20);
+ 	}
+ 	if (err)
+-		goto err_disable_regulators;
++		regulator_bulk_disable(ARRAY_SIZE(stmfts_supplies), sdata->supplies);
++
++	return err;
++}
++
++/* With the controller up: enable the interrupt and configure it. */
++static int stmfts_start(struct stmfts_data *sdata)
++{
++	int err;
+ 
+ 	enable_irq(sdata->client->irq);
+ 
+@@ -688,11 +697,21 @@ static int stmfts_power_on(struct stmfts_data *sdata)
+ 
+ err_disable_irq:
+ 	disable_irq(sdata->client->irq);
+-err_disable_regulators:
+ 	regulator_bulk_disable(ARRAY_SIZE(stmfts_supplies), sdata->supplies);
+ 	return err;
+ }
+ 
++static int stmfts_power_on(struct stmfts_data *sdata)
++{
++	int err;
++
++	err = stmfts_chip_on(sdata);
++	if (err)
++		return err;
++
++	return stmfts_start(sdata);
++}
++
+ static void stmfts_power_off(void *data)
+ {
+ 	struct stmfts_data *sdata = data;
+@@ -795,23 +814,34 @@ static int stmfts_probe(struct i2c_client *client)
+ 
+ 	input_set_drvdata(sdata->input, sdata);
+ 
++	dev_dbg(dev, "initializing ST-Microelectronics FTS...\n");
++
++	/*
++	 * Check that the controller is there before requesting the
++	 * interrupt: boards that can carry one of two touch controllers
++	 * (the Galaxy S8 has either this one or an S6SY761) describe both
++	 * on the same interrupt line, and an absent controller holding the
++	 * line while it times out keeps the present one from probing.
++	 */
++	err = stmfts_chip_on(sdata);
++	if (err)
++		return err;
++
+ 	/*
+-	 * stmfts_power_on expects interrupt to be disabled, but
+-	 * at this point the device is still off and I do not trust
+-	 * the status of the irq line that can generate some spurious
+-	 * interrupts. To be on the safe side it's better to not enable
+-	 * the interrupts during their request.
++	 * stmfts_start enables the interrupt once the controller is up.
++	 * The line may carry spurious interrupts until then, so do not
++	 * enable it while requesting it.
+ 	 */
+ 	err = devm_request_threaded_irq(dev, client->irq,
+ 					NULL, stmfts_irq_handler,
+ 					IRQF_ONESHOT | IRQF_NO_AUTOEN,
+ 					"stmfts_irq", sdata);
+-	if (err)
++	if (err) {
++		regulator_bulk_disable(ARRAY_SIZE(stmfts_supplies), sdata->supplies);
+ 		return err;
++	}
+ 
+-	dev_dbg(dev, "initializing ST-Microelectronics FTS...\n");
+-
+-	err = stmfts_power_on(sdata);
++	err = stmfts_start(sdata);
+ 	if (err)
+ 		return err;
+ 
