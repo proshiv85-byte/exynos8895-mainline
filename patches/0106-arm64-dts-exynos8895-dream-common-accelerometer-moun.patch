@@ -1,0 +1,34 @@
+From bed181bc6213ae73d2873ccc733210a9a519a297 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Mon, 14 Dec 2026 18:22:06 +0200
+Subject: [PATCH 106/106] arm64: dts: exynos8895-dream-common: accelerometer
+ mount matrix
+
+The sensor hub reports +g along y with the phone upright; with x and y
+flipped iio-sensor-proxy reports normal, left-up, right-up and
+bottom-up the right way round. Checked on the S8+.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+index 5f6527c56..9f608eb22 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+@@ -960,6 +960,14 @@ shub: sensorhub@0 {
+ 		samsung,mag-position = <6>;
+ 		samsung,glass-type = <0>;
+ 
++		/*
++		 * The hub reports the phone's frame the Android way (+g along
++		 * y upright); iio-sensor-proxy wants x and y the other way.
++		 */
++		mount-matrix = "-1", "0", "0",
++			       "0", "-1", "0",
++			       "0", "0", "1";
++
+ 		controller-data {
+ 			samsung,spi-feedback-delay = <0>;
+ 		};

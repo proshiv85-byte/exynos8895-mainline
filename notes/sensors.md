@@ -48,6 +48,11 @@ phone (1 g, 990 hPa here, 50–60 µT away from magnets):
 | ssp-light | lux, CCT, R/G/B/clear | lux as reported |
 | ssp-proximity | ADC | near at ≥ 2400 (the threshold the driver programs) |
 
+The hub reports the accelerometer in the phone's frame the Android way
+(+g along y with the phone upright). The device tree gives ssp-accel a
+mount matrix that flips x and y (`in_mount_matrix`), so iio-sensor-proxy
+reports normal, left-up, right-up and bottom-up the right way round.
+
 ## Gotchas
 
 - **SPI clock.** The s3c64xx driver's `clk_set_rate()` never reaches the

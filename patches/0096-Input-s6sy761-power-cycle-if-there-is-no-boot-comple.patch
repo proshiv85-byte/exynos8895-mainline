@@ -1,7 +1,7 @@
 From 351caa1ab340e60e38e5fdbd19db51ed34884abf Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Sun, 13 Dec 2026 20:20:43 +0000
-Subject: [PATCH 096/103] Input: s6sy761 - power cycle if there is no
+Subject: [PATCH 096/106] Input: s6sy761 - power cycle if there is no
  boot-complete event
 
 The bootloader leaves the touch supplies on (regulator-boot-on), so at

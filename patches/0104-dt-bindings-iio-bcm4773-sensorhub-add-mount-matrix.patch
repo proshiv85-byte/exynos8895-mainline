@@ -1,0 +1,30 @@
+From 8130f5d7295e2935ddf9ab4f1086645d787b96d5 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Mon, 14 Dec 2026 18:22:06 +0200
+Subject: [PATCH 104/106] dt-bindings: iio: bcm4773-sensorhub: add mount-matrix
+
+The hub firmware already turns the accelerometer readings into the
+phone's frame (samsung,accel-position), but the way Android does it:
++g along y with the phone upright. User space such as iio-sensor-proxy
+needs a mount matrix to relate that to its idea of the device frame.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../devicetree/bindings/iio/brcm,bcm4773-sensorhub.yaml       | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/iio/brcm,bcm4773-sensorhub.yaml b/Documentation/devicetree/bindings/iio/brcm,bcm4773-sensorhub.yaml
+index 2abab5448..1aae81098 100644
+--- a/Documentation/devicetree/bindings/iio/brcm,bcm4773-sensorhub.yaml
++++ b/Documentation/devicetree/bindings/iio/brcm,bcm4773-sensorhub.yaml
+@@ -69,6 +69,10 @@ properties:
+     $ref: /schemas/types.yaml#/definitions/uint32
+     description: Cover glass variant, selects the light sensor coefficients.
+ 
++  mount-matrix:
++    description: Mount matrix of the accelerometer, whose readings the hub
++      firmware already turns into the phone's frame (samsung,accel-position).
++
+   samsung,mag-matrix:
+     $ref: /schemas/types.yaml#/definitions/uint8-array
+     minItems: 27

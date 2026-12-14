@@ -1,7 +1,7 @@
 From 3469be6349ae445fa6e3e9b406617fcf0c2cc854 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Sun, 13 Dec 2026 14:45:15 +0200
-Subject: [PATCH 082/103] regulator: s2mps17: add LDO38
+Subject: [PATCH 082/106] regulator: s2mps17: add LDO38
 
 LDO38 supplies vdd_mcu_1p8, the 1.8 V rail of the BCM4773 sensor hub
 on the Galaxy S8/S8+/Note 8. Range and step as in the vendor driver:
