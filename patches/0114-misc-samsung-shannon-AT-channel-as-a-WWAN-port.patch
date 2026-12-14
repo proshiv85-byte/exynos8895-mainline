@@ -1,0 +1,282 @@
+From 5ba06bd28f5cded99f02517e3e0d0d4147c608bb Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Mon, 14 Dec 2026 22:13:21 +0200
+Subject: [PATCH 114/114] misc: samsung-shannon: AT channel as a WWAN port
+
+Register the CP's AT channel (umts_router) as a WWAN AT port, so that
+ModemManager finds the modem through the WWAN subsystem. The port exists
+only while the CP is online, so the AT probe gets answers; while it is
+open the channel's data goes to it instead of the umts_router device.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/misc/Kconfig           |   1 +
+ drivers/misc/samsung-shannon.c | 138 +++++++++++++++++++++++++++++----
+ 2 files changed, 123 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 4494608b7..50ca1324e 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -583,6 +583,7 @@ config SAMSUNG_SHANNON_MODEM
+ 	tristate "Samsung Shannon modem on Exynos (shared memory)"
+ 	depends on ARCH_EXYNOS || COMPILE_TEST
+ 	depends on ARM64 && NET && OF
++	depends on WWAN
+ 	select MFD_SYSCON
+ 	help
+ 	  Shared memory interface to the Samsung Shannon cellular modem
+diff --git a/drivers/misc/samsung-shannon.c b/drivers/misc/samsung-shannon.c
+index f2a15c601..2e6d614dc 100644
+--- a/drivers/misc/samsung-shannon.c
++++ b/drivers/misc/samsung-shannon.c
+@@ -37,6 +37,7 @@
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
+ #include <linux/unaligned.h>
++#include <linux/wwan.h>
+ 
+ /* MCU_IPC (mailbox) registers */
+ #define MCU_IPC_MCUCTLR		0x00
+@@ -248,6 +249,7 @@ struct shn_iod_desc {
+ 	u8 io;
+ 	bool lnk_hdr;
+ 	bool zerocopy;
++	bool wwan_at;		/* also a WWAN AT port, for ModemManager */
+ 	u16 ul_num, ul_size, dl_num, dl_size;
+ };
+ 
+@@ -261,7 +263,9 @@ static const struct shn_iod_desc shn_iods[] = {
+ 	IOD("umts_ipc1", 236, SHN_FMT, SHN_IO_MISC, true, 16, 4096, 32, 4096),
+ 	IOD("umts_rfs0", 245, SHN_RFS, SHN_IO_MISC, true, 16, 2048, 512, 2048),
+ 	IOD("umts_csd", 1, SHN_RAW, SHN_IO_MISC, true, 32, 2048, 64, 2048),
+-	IOD("umts_router", 25, SHN_RAW, SHN_IO_MISC, true, 16, 2048, 16, 2048),
++	{ .name = "umts_router", .ch = 25, .format = SHN_RAW, .io = SHN_IO_MISC,
++	  .lnk_hdr = true, .wwan_at = true,
++	  .ul_num = 16, .ul_size = 2048, .dl_num = 16, .dl_size = 2048 },
+ 	IOD("umts_dm0", 28, SHN_RAW, SHN_IO_MISC, true, 16, 2048, 128, 2048),
+ 	IOD("rmnet0", 10, SHN_RAW, SHN_IO_NET, false, 0, 2048, 0, 2048),
+ 	IOD("rmnet1", 11, SHN_RAW, SHN_IO_NET, false, 0, 2048, 0, 2048),
+@@ -288,6 +292,8 @@ struct shn_iod {
+ 	struct shannon *shn;
+ 	struct miscdevice misc;
+ 	struct net_device *ndev;
++	struct wwan_port *wwan;
++	bool wwan_on;		/* the WWAN port is open: it gets the RX */
+ 	struct sk_buff_head rxq;
+ 	struct sk_buff_head multi_q[128];
+ 	wait_queue_head_t wq;
+@@ -377,6 +383,7 @@ struct shannon {
+ 	struct sbd_global_desc *g_desc;
+ 	unsigned int desc_alloc, buff_alloc;
+ 	struct dentry *debugfs;
++	struct work_struct wwan_work;	/* AT port while the CP is online */
+ };
+ 
+ static const char *const state_names[] = {
+@@ -732,6 +739,7 @@ static void shn_set_state(struct shannon *shn, enum modem_state state)
+ 		else
+ 			netif_carrier_off(iod->ndev);
+ 	}
++	schedule_work(&shn->wwan_work);
+ 	shn_wake_all(shn);
+ }
+ 
+@@ -951,6 +959,10 @@ static int sbd_tx(struct shannon *shn, struct shn_rb *rb, const void *data,
+ 
+ static void iod_queue(struct shn_iod *iod, struct sk_buff *skb)
+ {
++	if (READ_ONCE(iod->wwan_on)) {
++		wwan_port_rx(iod->wwan, skb);
++		return;
++	}
+ 	if (skb_queue_len(&iod->rxq) > 2048) {
+ 		dev_warn_ratelimited(iod->shn->dev, "%s: RX queue full\n",
+ 				     iod->desc->name);
+@@ -1017,7 +1029,7 @@ static void rx_frame(struct shannon *shn, struct sk_buff *skb, u8 ch)
+ 		dev_warn_ratelimited(shn->dev, "frame for channel %u\n", ch);
+ 		goto drop;
+ 	}
+-	if (!atomic_read(&iod->opened)) {
++	if (!atomic_read(&iod->opened) && !READ_ONCE(iod->wwan_on)) {
+ 		dev_dbg(shn->dev, "%s not open, frame dropped\n", iod->desc->name);
+ 		goto drop;
+ 	}
+@@ -1666,19 +1678,16 @@ static int iod_send_frame(struct shannon *shn, struct shn_iod *iod,
+ 	return sbd_tx(shn, rb, frame, len, 0);
+ }
+ 
+-static ssize_t iod_write(struct file *filp, const char __user *data,
+-			 size_t count, loff_t *ppos)
++/* send @count bytes of a channel's data, in as many SIPC5 frames as needed */
++static int iod_tx(struct shn_iod *iod, const u8 *data, size_t count)
+ {
+-	struct shn_iod *iod = filp->private_data;
+ 	struct shannon *shn = iod->shn;
+ 	unsigned int max = iod->desc->ul_size ?: 0x10000;
+ 	unsigned int hlen, pad, chunk, copied = 0;
+ 	bool multi;
+ 	u8 *frame;
+-	int ret;
++	int ret = 0;
+ 
+-	if (!count)
+-		return 0;
+ 	if (sipc5_ipc_ch(iod->desc->ch) && shn->state != STATE_ONLINE &&
+ 	    shn->state != STATE_BOOTING)
+ 		return -EPERM;
+@@ -1694,10 +1703,7 @@ static ssize_t iod_write(struct file *filp, const char __user *data,
+ 
+ 	while (copied < count) {
+ 		chunk = min_t(unsigned int, count - copied, max - hlen);
+-		if (copy_from_user(frame + hlen, data + copied, chunk)) {
+-			ret = -EFAULT;
+-			goto out;
+-		}
++		memcpy(frame + hlen, data + copied, chunk);
+ 		frame[0] = SIPC5_START_MASK;
+ 		if (shn->aligned)
+ 			frame[0] |= SIPC5_PADDING_EXIST;
+@@ -1712,13 +1718,28 @@ static ssize_t iod_write(struct file *filp, const char __user *data,
+ 		memset(frame + hlen + chunk, 0, pad);
+ 		ret = iod_send_frame(shn, iod, frame, hlen + chunk + pad);
+ 		if (ret < 0)
+-			goto out;
++			break;
+ 		copied += chunk;
+ 	}
+-	ret = count;
+-out:
+ 	kfree(frame);
+-	return ret;
++	return ret < 0 ? ret : 0;
++}
++
++static ssize_t iod_write(struct file *filp, const char __user *data,
++			 size_t count, loff_t *ppos)
++{
++	struct shn_iod *iod = filp->private_data;
++	void *buf;
++	int ret;
++
++	if (!count)
++		return 0;
++	buf = memdup_user(data, count);
++	if (IS_ERR(buf))
++		return PTR_ERR(buf);
++	ret = iod_tx(iod, buf, count);
++	kfree(buf);
++	return ret ?: count;
+ }
+ 
+ static long iod_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+@@ -1847,10 +1868,93 @@ DEFINE_SHOW_ATTRIBUTE(shn_rings);
+ 
+ /* ------------------------------------------------------------ probe */
+ 
++/*
++ * The AT channel as a WWAN port (/dev/wwanNat0), where ModemManager finds
++ * it. While the port is open the channel's data goes there and not to the
++ * umts_router device.
++ */
++static int shn_wwan_start(struct wwan_port *port)
++{
++	struct shn_iod *iod = wwan_port_get_drvdata(port);
++
++	WRITE_ONCE(iod->wwan_on, true);
++	return 0;
++}
++
++static void shn_wwan_stop(struct wwan_port *port)
++{
++	struct shn_iod *iod = wwan_port_get_drvdata(port);
++
++	WRITE_ONCE(iod->wwan_on, false);
++}
++
++static int shn_wwan_tx(struct wwan_port *port, struct sk_buff *skb)
++{
++	struct shn_iod *iod = wwan_port_get_drvdata(port);
++	int ret;
++
++	if (iod->shn->state != STATE_ONLINE)
++		return -ENODEV;
++	ret = skb_linearize(skb);
++	ret = ret ?: iod_tx(iod, skb->data, skb->len);
++	if (!ret)
++		consume_skb(skb);
++	return ret;
++}
++
++static const struct wwan_port_ops shn_wwan_ops = {
++	.start = shn_wwan_start,
++	.stop = shn_wwan_stop,
++	.tx = shn_wwan_tx,
++};
++
++/*
++ * The AT port exists only while the CP is online, so that ModemManager
++ * probes it when it can answer.
++ */
++static void shn_wwan_work(struct work_struct *work)
++{
++	struct shannon *shn = container_of(work, struct shannon, wwan_work);
++	bool online = READ_ONCE(shn->state) == STATE_ONLINE;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(shn->iods); i++) {
++		struct shn_iod *iod = &shn->iods[i];
++		struct wwan_port *port;
++
++		if (!iod->desc || !iod->desc->wwan_at || online == !!iod->wwan)
++			continue;
++		if (!online) {
++			WRITE_ONCE(iod->wwan_on, false);
++			wwan_remove_port(iod->wwan);
++			iod->wwan = NULL;
++			continue;
++		}
++		port = wwan_create_port(shn->dev, WWAN_PORT_AT, &shn_wwan_ops,
++					NULL, iod);
++		if (IS_ERR(port))
++			dev_err(shn->dev, "%s: WWAN port: %pe\n",
++				iod->desc->name, port);
++		else
++			iod->wwan = port;
++	}
++}
++
+ static void shn_unregister(struct shannon *shn)
+ {
+ 	int i;
+ 
++	cancel_work_sync(&shn->wwan_work);
++	for (i = 0; i < ARRAY_SIZE(shn->iods); i++) {
++		struct shn_iod *iod = &shn->iods[i];
++
++		if (iod->wwan) {
++			WRITE_ONCE(iod->wwan_on, false);
++			wwan_remove_port(iod->wwan);
++			iod->wwan = NULL;
++		}
++	}
++
+ 	for (i = 0; i < ARRAY_SIZE(shn->iods); i++) {
+ 		struct shn_iod *iod = &shn->iods[i];
+ 
+@@ -1916,6 +2020,7 @@ static int shn_register(struct shannon *shn)
+ 				iod->misc.fops = NULL;
+ 				goto err;
+ 			}
++
+ 		} else if (iod->desc->io == SHN_IO_NET) {
+ 			struct net_device *ndev;
+ 			struct shn_netpriv *priv;
+@@ -2001,6 +2106,7 @@ static int shn_probe(struct platform_device *pdev)
+ 	shn->irq_cp_reset_req = platform_get_irq_byname_optional(pdev,
+ 								 "cp-reset-req");
+ 
++	INIT_WORK(&shn->wwan_work, shn_wwan_work);
+ 	ret = shn_register(shn);
+ 	if (ret)
+ 		return ret;

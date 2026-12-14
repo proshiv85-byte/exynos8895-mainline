@@ -1,7 +1,7 @@
 From 8130f5d7295e2935ddf9ab4f1086645d787b96d5 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Mon, 14 Dec 2026 18:22:06 +0200
-Subject: [PATCH 104/113] dt-bindings: iio: bcm4773-sensorhub: add mount-matrix
+Subject: [PATCH 104/114] dt-bindings: iio: bcm4773-sensorhub: add mount-matrix
 
 The hub firmware already turns the accelerometer readings into the
 phone's frame (samsung,accel-position), but the way Android does it:

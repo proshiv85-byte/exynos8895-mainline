@@ -1,7 +1,7 @@
 From e33cb99f701ca155efe419cdb6d8b60e2cf1bcba Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Thu, 12 Nov 2026 19:25:12 +0000
-Subject: [PATCH 102/113] Input: s6sy761 - report palms as MT_TOOL_PALM
+Subject: [PATCH 102/114] Input: s6sy761 - report palms as MT_TOOL_PALM
 
 The controller can tell palms from fingers, and the vendor driver
 (sec_ts) switches palm and wet detection on along with touch. Do the

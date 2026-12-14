@@ -35,8 +35,13 @@ RADIO = os.environ.get('RADIO')
 SOCK = os.environ.get('SOCK', '/run/shannon.sock')
 LOG = open(os.environ.get('LOG', '/root/modem/shannond.log'), 'a', buffering=1)
 AT_TIMEOUT = float(os.environ.get('AT_TIMEOUT', '30'))
+# call audio: CP voice path (1 handset, 2 speaker?) and volume, and the
+# script that routes the A-Box (empty: none)
+CALL_PATH = int(os.environ.get('CALL_PATH', '1'))
+CALL_VOLUME = int(os.environ.get('CALL_VOLUME', '5'))
+CALL_AUDIO = os.environ.get('CALL_AUDIO', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call-audio.sh'))
 t0 = time.time()
-state = {'sim': None, 'phone': None, 'calls': {}, 'voice': {}, 'clip': None}
+state = {'sim': None, 'phone': None, 'calls': {}, 'voice': {}, 'voice_dir': {}, 'clip': None}
 # IPC call status values (libsamsung-ipc names; 1, 3 and 4 seen so far)
 CALL_STATES = {1: 'dialing', 2: 'alerting', 3: 'connected', 4: 'released'}
 
@@ -154,6 +159,31 @@ def msg_pdp_state(cid, up):
     return bytes([0x0d, 0x04, 0x03, int(up), cid]) + bytes(244 - 5)
 
 
+def msgs_call_sound():
+    # the CP checks its voice device settings when a call starts: without
+    # these the voice firmware fails ("VSS checkDevParam") and faults
+    return [bytes([0x09, 0x09, 0x01, 0x01]),                  # clock on
+            bytes([0x09, 0x03, 0x03, CALL_PATH, 0x00]),       # audio path
+            bytes([0x09, 0x01, 0x03, 0x01, CALL_VOLUME])]     # voice volume
+
+
+call_audio_on = False
+
+
+def call_audio(on):
+    global call_audio_on
+    if on == call_audio_on:
+        return
+    call_audio_on = on
+    log('call audio', 'on' if on else 'off')
+    if on:
+        for m in msgs_call_sound():
+            ipc_send(m)
+    if CALL_AUDIO and os.path.exists(CALL_AUDIO):
+        subprocess.Popen(['sh', CALL_AUDIO, 'on' if on else 'off'],
+                         stdin=subprocess.DEVNULL, stdout=LOG, stderr=LOG)
+
+
 # ------------------------------------------------------------ IPC input
 def ipc_input(b):
     if len(b) < 7:
@@ -172,14 +202,23 @@ def ipc_input(b):
         cause = d[5] if len(d) > 5 else 0
         log('voice call %d: %s%s' % (cid, st, ' (cause %d)' % cause if cause else ''))
         if cid == 0:
-            pass                # before the CP has given the call an id
+            if st != 'released':
+                call_audio(True)    # before the CP has given the call an id
         elif st == 'released':
             state['voice'].pop(cid, None)
+            state['voice_dir'].pop(cid, None)
         else:
             state['voice'][cid] = st
+            state['voice_dir'].setdefault(cid, 'out')
+            call_audio(True)
+        if not state['voice'] and st == 'released':
+            call_audio(False)
     elif (g, i) == (0x02, 0x02):                 # incoming call
         log('voice incoming call (IPC):', d[:32].hex(' '))
-        state['voice'][d[1] if len(d) > 1 else 0] = 'incoming'
+        cid = d[1] if len(d) > 1 else 0
+        state['voice'][cid] = 'incoming'
+        state['voice_dir'][cid] = 'in'
+        call_audio(True)
     elif (g, i) == (0x0d, 0x09) and len(d) >= 15:   # GPRS IP configuration
         cid, ip = d[0], '.'.join(str(x) for x in d[3:7])
         dns = ['.'.join(str(x) for x in d[7:11]), '.'.join(str(x) for x in d[11:15])]
@@ -317,8 +356,18 @@ def command(conn, line):
             s = ipc_send(msg_define_pdp(int(w[2]), w[3]))
         elif w[:2] == ['pdp', 'lte']:
             s = ipc_send(msg_lte_attach(int(w[2]), w[3]))
+        elif w[:2] == ['pdp', 'info']:
+            c = state['calls'].get(int(w[2]))
+            return reply(conn, 'ip %s dns %s' % (c[0], ' '.join(c[1])) if c else 'none')
         elif w[0] == 'pdp' and w[1] in ('up', 'down'):
-            s = ipc_send(msg_pdp_state(int(w[2]), w[1] == 'up'))
+            cid = int(w[2])
+            s = ipc_send(msg_pdp_state(cid, w[1] == 'up'))
+            if w[1] == 'down' and state['calls'].pop(cid, None):
+                subprocess.run(['ip', 'addr', 'flush', 'dev', 'rmnet%d' % (cid - 1)])
+        elif w[0] == 'calls':
+            # the voice calls for ModemManager: "<id> <in|out> <state>"
+            return reply(conn, '\n'.join('%d %s %s' % (c, state['voice_dir'].get(c, 'out'), st)
+                                         for c, st in sorted(state['voice'].items())))
         elif w[0] == 'status':
             return reply(conn, 'sim %s phone %s calls %s voice %s' % (
                 None if state['sim'] is None else hex(state['sim']),

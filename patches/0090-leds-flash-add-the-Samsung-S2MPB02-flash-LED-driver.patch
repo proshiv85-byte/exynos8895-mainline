@@ -1,7 +1,7 @@
 From 3f9638b4d85bc28af0ec1a2e36d206b9dbad7485 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Sun, 13 Dec 2026 16:50:18 +0200
-Subject: [PATCH 090/113] leds: flash: add the Samsung S2MPB02 flash LED driver
+Subject: [PATCH 090/114] leds: flash: add the Samsung S2MPB02 flash LED driver
 
 The S2MPB02 camera PMIC of the Galaxy S8, S8+ and Note 8 drives the rear
 flash LED: torch mode (20-300 mA, here up to the vendor's 240 mA) and

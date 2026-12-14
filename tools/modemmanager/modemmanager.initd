@@ -1,0 +1,12 @@
+#!/sbin/openrc-run
+# ModemManager for OpenRC (ARMtix has no service package for it)
+description="Mobile broadband modem manager"
+command=/usr/bin/ModemManager
+command_args="${MM_ARGS}"
+command_background=yes
+pidfile=/run/ModemManager.pid
+
+depend() {
+	need dbus
+	after udev
+}

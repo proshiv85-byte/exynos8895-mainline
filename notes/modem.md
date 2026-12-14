@@ -2,10 +2,11 @@
 
 State 2026-11-28: the CP boots on mainline, registers on LTE, and mobile data
 works on `rmnet0` (13.5 Mbit/s down, ~1 Mbit/s up on my indoor test, ping
-15–30 ms). AT commands work. Since 2026-12-14 voice calls connect (dialing
-out on 2G, hang-up) but have **no audio** yet: that needs the CP↔ABOX voice
-path. SMS, incoming calls, PIN entry, IMS/VoLTE and suspend with the CP up
-are untested or missing.
+15–30 ms). AT commands work. Since 2026-12-14 ModemManager drives the modem (own
+plugin, see below): registration, outgoing voice calls and mobile data. Call
+audio (downlink, earpiece) works on the `wip-call-audio` kernel branch, not
+merged yet. SMS, incoming calls, the call uplink (mic), PIN entry, IMS/VoLTE
+and suspend with the CP up are untested or missing.
 
 ## Pieces
 
@@ -126,13 +127,47 @@ uses the normal playback route to UAIF0 and the device path (`incall_nb-handset`
 `abox-vss` driver only clears a magic word at `cp_size + 0x500000` in the
 shared memory.
 
+## ModemManager
+
+The AT channel is also a WWAN AT port, `/dev/wwan0at0`, while the CP is
+online; ModemManager finds it by itself. The generic plugin doesn't work with
+this CP, so [`tools/modemmanager`](../tools/modemmanager) has a `shannon`
+plugin, built on the phone against the source of the installed ModemManager
+(`build-plugin.sh`, needs `glib2-devel`; the daemon's object layouts depend
+on its build options, so they match the distribution's). What it changes:
+
+- no `ATZ` when enabling (`+CME ERROR: 100`), voice support without the
+  `ATH` check (`+CME ERROR: 3` without a call)
+- LTE capability: the generic checks find only GSM/UMTS, then ModemManager
+  doesn't follow the EPS registration and stays "searching" whenever the CS
+  registration drops
+- drops the `CLIR:255` line in the `ATD` response and the bare `CONNECT`
+  the CP sends when a call connects (ModemManager took it as a command reply)
+- the call list comes from shannond (IPC `02 05` / `02 02`), not `+CLCC`:
+  that fails until a call is active and then reports an outgoing voice call
+  as incoming data
+- data: the bearer asks shannond to activate context 1 over IPC (`pdp up`)
+  and reports `rmnet0` with the address the CP sends (static IPv4, /32)
+
+Use: `MM=1 tools/modem/modem-up.sh` (shannond sets up the radio and the LTE
+profile, then ModemManager takes over), then `mmcli -m any
+--simple-connect="apn=internet"`, `mmcli -m any
+--voice-create-call="number=..."` and `mmcli -o <call> --start`.
+`modemmanager.initd` is an OpenRC service. shannond runs
+`tools/modem/call-audio.sh` when a call starts and ends (WIP kernel only).
+
+Call audio limits: the voice firmware on the ABOX meets the CP once per
+firmware boot, so after a CP restart call audio needs a reboot. Booting the
+ABOX firmware again while the CP runs hangs the phone.
+
 ## Next
 
 - serve the RFS file requests (OMC/audio data), write NV back to EFS safely
   (and `nv_data.bin.md5`)
-- call audio: RDMA4 / WDMA2 as "call" streams in the ABOX driver, NSRC1
-  routing, the VSS magic word (see Voice calls)
+- call audio: from the `wip-call-audio` branch into proper code (ALSA or
+  driver-side call routing), uplink test, ABOX restart for a new CP
 - incoming calls (`RING` / `+CLIP`, IPC `02 02`), SMS
-- a tty for the AT channel and a ModemManager/oFono backend, or a small RIL
+- a dialer (Plasma Dialer or GNOME Calls, not packaged on ARMtix), SMS
+  through ModemManager
 - CP crash handling (CRASH_EXIT, watchdog), suspend with the CP running
   (wakelock/status bits), DT binding and cleanup for upstream
