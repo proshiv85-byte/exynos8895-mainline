@@ -1,0 +1,47 @@
+From 6d6edd3a5f97b707abfe773a80381c59b80df43a Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 14 Dec 2026 21:02:07 +0200
+Subject: [PATCH 111/113] pinctrl: samsung: runtime PM for controllers inside a
+ power domain
+
+The Exynos8895 A-Box pin controller (13e60000, gph0/1/3, only used by
+the A-Box) sits in the A-Box power domain without runtime PM, which
+genpd counts as busy, so the domain never powers off. Enable runtime PM
+(no callbacks) for Samsung pin controllers inside a power domain; the
+consumer re-applies its pin states after the domain was off.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/pinctrl/samsung/pinctrl-samsung.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/pinctrl/samsung/pinctrl-samsung.c b/drivers/pinctrl/samsung/pinctrl-samsung.c
+index 5ecc9ed4c..60b44cfad 100644
+--- a/drivers/pinctrl/samsung/pinctrl-samsung.c
++++ b/drivers/pinctrl/samsung/pinctrl-samsung.c
+@@ -23,6 +23,7 @@
+ #include <linux/irqdomain.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/property.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+@@ -1319,6 +1320,17 @@ static int samsung_pinctrl_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err_unregister;
+ 
++	/*
++	 * A controller inside a power domain (Exynos8895 A-Box) must not keep
++	 * the domain on by itself: genpd counts a device without runtime PM as
++	 * busy. Its consumer re-applies its pin states after a power cycle.
++	 */
++	if (dev->pm_domain) {
++		ret = devm_pm_runtime_enable(dev);
++		if (ret)
++			return ret;
++	}
++
+ 	platform_set_drvdata(pdev, drvdata);
+ 
+ 	return 0;

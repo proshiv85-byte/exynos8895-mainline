@@ -1,7 +1,7 @@
 From bed181bc6213ae73d2873ccc733210a9a519a297 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Mon, 14 Dec 2026 18:22:06 +0200
-Subject: [PATCH 106/109] arm64: dts: exynos8895-dream-common: accelerometer
+Subject: [PATCH 106/113] arm64: dts: exynos8895-dream-common: accelerometer
  mount matrix
 
 The sensor hub reports +g along y with the phone upright; with x and y

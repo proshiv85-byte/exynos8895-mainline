@@ -31,7 +31,7 @@ already works.
 | # | Item | Why it matters | Effort | Notes |
 |---|---|---|---|---|
 | 12 | ~~USB host / OTG~~, USB 3 | **Host mode done** (S2MM005 Type-C driver, VBUS from the charger). | M–L | USB 3: the PHY now sets up the SuperSpeed part (vendor tuning, CR-port writes) and picks the port for the plug orientation from gpi1-7 as the vendor does; **untested at 5 Gbps** (only USB 2 cables so far). gpi1-7 didn't change when the plug was flipped with a USB 2 cable: check with a USB 3 cable, both ways round. |
-| 13 | **Audio** | Speaker, earpiece, mics. | L | **Headphone and loudspeaker playback work** (ABOX + Calliope firmware, CS47L93 with FLL1 from MCLK1 = XCLKOUT 26 MHz). Loudspeaker: MAX98506 on UAIF4, pins gph3-0..3 (the vendor DT names the wrong ones), picked with the `Output` control: see [notes/loudspeaker.md](notes/loudspeaker.md). **Earpiece, the two mics (capture through WDMA1) and jack detection work** (the MICD clamp on JD1 + JD2, the output follows the jack). Next: the headset mic and buttons (untested), the ABOX ASRC for 44.1 kHz, ABOX system suspend (a suspend followed by playback crashes the DSP). |
+| 13 | **Audio** | Speaker, earpiece, mics. | L | **Headphone and loudspeaker playback work** (ABOX + Calliope firmware, CS47L93 with FLL1 from MCLK1 = XCLKOUT 26 MHz). Loudspeaker: MAX98506 on UAIF4, pins gph3-0..3 (the vendor DT names the wrong ones), picked with the `Output` control: see [notes/loudspeaker.md](notes/loudspeaker.md). **Earpiece, the two mics (capture through WDMA1) and jack detection work** (the MICD clamp on JD1 + JD2, the output follows the jack). Next: the headset mic and buttons (untested), the ABOX ASRC for 44.1 kHz, suspend with a stream open (refused for now). ABOX system suspend works (ported from Saihaj Johal's S8 work: power down before sleep, firmware booted again on resume, power cycle after an aborted suspend). |
 | 14 | ~~**Sensors**~~ (accelerometer, gyro, magnetometer, barometer, light, proximity) | **Done** (BCM4773 hub driver + Samsung's `lhd` in a chroot; [notes](notes/sensors.md)). | — | Follow-ups: an own patch loader instead of `lhd`, magnetometer calibration, the patch and chroot in the TWRP zip installer, GNSS. |
 | 15 | **NFC** | Low value on Linux. | M | Samsung S3NRN82; mainline `s3fwrn5` might cover it. |
 | 16 | **Modem**: ~~boot, LTE data~~, SMS, calls | Phone functions. | L–XL | **CP boots, LTE data on `rmnet0` works** ([notes](notes/modem.md)), AT commands work. **Voice calls connect** (dial out on 2G, hang up) **without audio**; the call audio plan (ABOX RDMA4/WDMA2 "call" streams and the VSS) is in the notes. The CP is booted by own code (no Samsung `cbd` any more). Next: RFS file serving, ModemManager (AT tty) or a small RIL for SMS/calls, CP↔ABOX audio for voice. |
@@ -48,7 +48,7 @@ already works.
 
 - **"CPU1 failed to come online"**: seen once in about 16 boots; not reproduced since.
 - **WiFi**: hotspot / P2P and power saving not tried. Wi-Fi 7 routers crashed the firmware on association (its BSS max idle support); patch 0033 turns that off.
-- **Suspend**: once in 20 resumes, the first fuel gauge / battery thermistor read timed out (-110); "Power domain abox disable failed" on every suspend (harmless so far).
+- **Suspend**: once in 20 resumes, the first fuel gauge / battery thermistor read timed out (-110). The rear camera's focus motor (`ak7375`) fails to resume (I2C -110) and its clock is then disabled twice (a WARN).
 - **Display**: no plane blend-mode property; full power-up from off is missing, which suspend will need.
 
 ## Housekeeping

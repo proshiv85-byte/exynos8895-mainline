@@ -1,0 +1,48 @@
+From 577144dc38f2a467d7988e30193d58340d8d60a5 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 14 Dec 2026 21:02:07 +0200
+Subject: [PATCH 112/113] arm64: dts: exynos8895: A-Box sleep pin state
+
+Give the A-Box a "sleep" pin state for when its domain powers off: the
+vendor idle state of the codec and speaker amplifier buses (input,
+pull-down).
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-pinctrl.dtsi | 8 ++++++++
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi         | 3 ++-
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-pinctrl.dtsi b/arch/arm64/boot/dts/exynos/exynos8895-pinctrl.dtsi
+index 65f25cf39..608180f3c 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-pinctrl.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895-pinctrl.dtsi
+@@ -50,6 +50,14 @@ aud_spk_bus: aud-spk-bus-pins {
+ 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+ 		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+ 	};
++
++	/* the vendor "idle" state, while the A-Box domain is cycled */
++	aud_bus_sleep: aud-bus-sleep-pins {
++		samsung,pins = "gph0-1", "gph0-2", "gph0-3", "gph0-4",
++			       "gph3-0", "gph3-1", "gph3-2", "gph3-3";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
++	};
+ };
+ 
+ &pinctrl_alive {
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index dea08db69..fa3145d62 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -1980,7 +1980,8 @@ abox: audio-controller@13e50000 {
+ 			power-domains = <&pd_abox>;
+ 			samsung,pmu-syscon = <&pmu_system_controller>;
+ 			pinctrl-0 = <&aud_codec_bus &aud_spk_bus>;
+-			pinctrl-names = "default";
++			pinctrl-1 = <&aud_bus_sleep>;
++			pinctrl-names = "default", "sleep";
+ 			#sound-dai-cells = <0>;
+ 			status = "disabled";
+ 		};

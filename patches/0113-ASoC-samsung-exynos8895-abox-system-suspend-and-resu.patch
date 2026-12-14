@@ -1,0 +1,390 @@
+From 23a93b03bfc66472060d08448acd4609f91de150 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 14 Dec 2026 21:06:16 +0200
+Subject: [PATCH 113/113] ASoC: samsung: exynos8895-abox: system suspend and
+ resume
+
+genpd powers pd_abox off during system sleep once all its devices are
+suspended, with the firmware running and CMU_ABOX losing its setup; the
+first A-Box register access after resume then hangs the bus, and audio
+after an s2idle ended in a firmware IPC timeout and a System MMU fault.
+
+Power down for system sleep: stop the firmware and wait for the
+Cortex-A7 to power down, save what the vendor PMU CAL saves (PLL_AUD,
+the CMU_ABOX muxes, dividers, gates and Q-channel controls, two SYSREG
+settings), set CA7_OPTION bit 16, put the pins in their sleep state and
+the interrupt off. Power up on resume: restore, boot the firmware again
+and set up the routing. With a PCM open, refuse to suspend for now.
+
+If the suspend ends before genpd's noirq phase (another device failed to
+suspend, or a pm_test level), pd_abox never goes off and booting the
+firmware without a power cycle hangs in its init. genpd refuses to power
+the domain off while the system resume is in progress, so when
+SPUS_CTRL0 shows the domain kept its state, cycle it from a freezable
+work item, which runs once tasks are thawed. The Output control takes
+the same lock, so the route is never written while the domain is off.
+
+[ported onto the driver with capture; without the firmware restart after
+each stream, which this driver doesn't need and which would break the
+voice firmware's handshake with the modem]
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ sound/soc/samsung/exynos8895-abox.c | 289 ++++++++++++++++++++++++++++
+ 1 file changed, 289 insertions(+)
+
+diff --git a/sound/soc/samsung/exynos8895-abox.c b/sound/soc/samsung/exynos8895-abox.c
+index c3598fcf3..658d47ba7 100644
+--- a/sound/soc/samsung/exynos8895-abox.c
++++ b/sound/soc/samsung/exynos8895-abox.c
+@@ -27,9 +27,12 @@
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
++#include <linux/workqueue.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+ 
+@@ -77,6 +80,7 @@
+ #define CA7_LOCAL_PWR_CFG	BIT(0)
+ #define CA7_STATUS_ON		BIT(0)
+ #define CA7_ENABLE_CPU		BIT(15)
++#define CA7_OPTION_PD_BIT16	BIT(16)	/* set by the vendor abox_off sequence */
+ 
+ /* ABOX SYSREG */
+ #define SYSREG_L2_CACHE_CON	0x0328
+@@ -265,6 +269,14 @@ struct abox {
+ 	unsigned int fmt;
+ 	enum abox_output output;
+ 	bool booted;
++
++	/* system sleep: the domain powers off, the firmware boots again */
++	int irq;
++	struct device *pd_devs[2];	/* SysMMU, pin controller: same domain */
++	u32 pd_save[64];
++	struct mutex hw_lock;		/* booted + register access vs. power cycles */
++	bool suspended;			/* firmware stopped for system sleep */
++	struct work_struct resume_work;	/* power cycle after an aborted suspend */
+ 	/* per direction: SNDRV_PCM_STREAM_PLAYBACK (RDMA0), _CAPTURE (WDMA1) */
+ 	struct snd_pcm_substream *substream[2];
+ 	u32 pointer[2];
+@@ -691,9 +703,17 @@ void exynos8895_abox_set_output(struct snd_soc_dai *dai,
+ {
+ 	struct abox *abox = snd_soc_dai_get_drvdata(dai);
+ 
++	/*
++	 * The Output control can change at any time, also while the domain is
++	 * off for system sleep: never touch the route register then (a
++	 * powered-off block stalls the bus). Power up sets the route from
++	 * abox->output.
++	 */
++	mutex_lock(&abox->hw_lock);
+ 	abox->output = output;
+ 	if (abox->booted)
+ 		abox_route(abox);
++	mutex_unlock(&abox->hw_lock);
+ }
+ EXPORT_SYMBOL_GPL(exynos8895_abox_set_output);
+ 
+@@ -1070,6 +1090,269 @@ static int abox_setup_memory(struct abox *abox)
+ 	return ret;
+ }
+ 
++/*
++ * What the vendor PMU CAL saves before and restores after an A-Box domain
++ * power cycle (pmucal_local_exynos8895.h abox_save[], in its order): PLL_AUD,
++ * the CPU clock input mux, every divider, mux and gate, the Q-channel
++ * controls, and two SYSREG settings. Without them the PMU refuses to power
++ * the domain down a second time.
++ */
++static const struct {
++	u8 sysreg;	/* else CMU */
++	u16 offset;
++	u32 mask;	/* of the bits restored */
++} abox_pd_regs[] = {
++	{ 0, 0x0000, ~0 }, { 0, 0x0124, ~0 }, { 0, 0x0128, ~0 },
++	{ 0, 0x012c, ~0 }, { 0, 0x0130, ~0 },
++	{ 0, 0x1838, ~0 }, { 0, 0x1834, ~0 }, { 0, 0x1830, ~0 },
++	{ 0, 0x182c, ~0 }, { 0, 0x1828, ~0 }, { 0, 0x1820, ~0 },
++	{ 0, 0x181c, ~0 }, { 0, 0x1818, ~0 }, { 0, 0x1814, ~0 },
++	{ 0, 0x1810, ~0 }, { 0, 0x180c, ~0 }, { 0, 0x1808, ~0 },
++	{ 0, 0x1804, ~0 }, { 0, 0x1800, ~0 },
++	{ 0, 0x1014, ~0 }, { 0, 0x1010, ~0 }, { 0, 0x100c, ~0 },
++	{ 0, 0x1008, ~0 }, { 0, 0x1004, ~0 }, { 0, 0x1000, ~0 },
++	{ 0, 0x2034, ~0 }, { 0, 0x2030, ~0 }, { 0, 0x202c, ~0 },
++	{ 0, 0x2028, ~0 }, { 0, 0x2024, ~0 }, { 0, 0x2020, ~0 },
++	{ 0, 0x0100, ~0 },
++	{ 0, CMU_PLL_CON0, ~0 },	/* then wait for the lock */
++	{ 0, 0x3038, ~0 }, { 0, 0x3034, ~0 }, { 0, 0x3030, ~0 },
++	{ 0, 0x302c, ~0 }, { 0, 0x3028, ~0 }, { 0, 0x3024, ~0 },
++	{ 0, 0x3020, ~0 }, { 0, 0x301c, ~0 }, { 0, 0x3018, ~0 },
++	{ 0, 0x3014, ~0 }, { 0, 0x3010, ~0 }, { 0, 0x300c, ~0 },
++	{ 0, 0x3004, ~0 }, { 0, 0x3000, ~0 },
++	{ 0, 0x0800, GENMASK(29, 28) },
++	{ 1, 0x0200, ~0 }, { 1, 0x0300, ~0 },
++};
++
++static void __iomem *abox_pd_reg(struct abox *abox, int i)
++{
++	return (abox_pd_regs[i].sysreg ? abox->sysreg : abox->cmu) +
++	       abox_pd_regs[i].offset;
++}
++
++static void abox_pd_save(struct abox *abox)
++{
++	int i;
++
++	BUILD_BUG_ON(ARRAY_SIZE(abox_pd_regs) > ARRAY_SIZE(abox->pd_save));
++	for (i = 0; i < ARRAY_SIZE(abox_pd_regs); i++)
++		abox->pd_save[i] = readl(abox_pd_reg(abox, i));
++}
++
++static int abox_pd_restore(struct abox *abox)
++{
++	void __iomem *reg;
++	u32 mask, val;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(abox_pd_regs); i++) {
++		reg = abox_pd_reg(abox, i);
++		mask = abox_pd_regs[i].mask;
++		val = abox->pd_save[i] & mask;
++		if (mask != ~0)
++			val |= readl(reg) & ~mask;
++		writel(val, reg);
++		if (!abox_pd_regs[i].sysreg &&
++		    abox_pd_regs[i].offset == CMU_PLL_CON0 &&
++		    (val & BIT(31)) &&
++		    readl_poll_timeout(reg, val, val & PLL_STABLE, 10, 10000)) {
++			dev_err(abox->dev, "PLL_AUD does not lock again\n");
++			return -ETIMEDOUT;
++		}
++	}
++	return 0;
++}
++
++/*
++ * Power down stops the firmware and the Cortex-A7, saves what the vendor
++ * PMU CAL saves and leaves the domain free to power off; power up restores
++ * it and boots the firmware again once the domain is back on.
++ */
++static void abox_power_down(struct abox *abox)
++{
++	struct abox_ipc_msg msg = { .ipcid = IPC_SYSTEM };
++	u32 status;
++	int ret;
++
++	msg.msg.system.msgtype = ABOX_SUSPEND;
++	abox_ipc(abox, &msg);
++
++	abox->booted = false;
++	abox->version = 0;	/* no IPC until BOOT_DONE */
++	regmap_update_bits(abox->pmu, PMU_CA7_OPTION, CA7_ENABLE_CPU, 0);
++	regmap_update_bits(abox->pmu, PMU_CA7_CONFIGURATION, CA7_LOCAL_PWR_CFG, 0);
++	/*
++	 * The Cortex-A7 only powers down once the firmware has gone to WFI,
++	 * and the domain only once the A7 is down. Right after a boot the
++	 * firmware is busy for ~2.5 s (it registers its PCM dumps).
++	 */
++	ret = regmap_read_poll_timeout(abox->pmu, PMU_CA7_STATUS, status,
++				       !(status & CA7_STATUS_ON), 1000, 4000000);
++	if (ret)
++		dev_warn(abox->dev, "Cortex-A7 does not power down (%08x)\n",
++			 status);
++	abox_pd_save(abox);
++	regmap_update_bits(abox->pmu, PMU_CA7_OPTION, CA7_OPTION_PD_BIT16,
++			   CA7_OPTION_PD_BIT16);
++
++	/* no A-Box register access while the domain is off */
++	disable_irq(abox->irq);
++	pinctrl_pm_select_sleep_state(abox->dev);
++}
++
++static int abox_power_up(struct abox *abox)
++{
++	int ret;
++
++	/* the pin registers were lost; abox_boot() releases the pad retention */
++	pinctrl_pm_select_default_state(abox->dev);
++	enable_irq(abox->irq);
++
++	ret = abox_pd_restore(abox);
++	ret = ret ?: abox_boot(abox);
++	if (ret) {
++		dev_err(abox->dev, "firmware restart failed: %d\n", ret);
++		return ret;
++	}
++	abox_configure(abox);
++	abox->booted = true;
++	return 0;
++}
++
++/*
++ * Power the A-Box domain off and on, after abox_power_down(). The probe
++ * holds a runtime PM reference (and ASoC one per open PCM): drop them for
++ * the cycle. The SysMMU and the pin controller are suspended after us
++ * through their device links, asynchronously: suspend them here and check
++ * the domain really went off (SPUS_CTRL0 is 0 after a reset).
++ */
++static int abox_cycle_domain(struct abox *abox)
++{
++	int ret = 0, refs, i, try;
++
++	refs = atomic_read(&abox->dev->power.usage_count);
++	for (i = 1; i < refs; i++)
++		pm_runtime_put_noidle(abox->dev);
++	for (try = 0; try < 3; try++) {
++		pm_runtime_put_sync(abox->dev);
++		for (i = 0; i < ARRAY_SIZE(abox->pd_devs); i++) {
++			if (!abox->pd_devs[i])
++				continue;
++			pm_runtime_suspend(abox->pd_devs[i]);
++			if (!pm_runtime_suspended(abox->pd_devs[i]))
++				dev_warn(abox->dev, "%s still %s\n",
++					 dev_name(abox->pd_devs[i]),
++					 pm_runtime_active(abox->pd_devs[i]) ?
++					 "active" : "busy");
++		}
++		ret = pm_runtime_resume_and_get(abox->dev);
++		if (ret || !readl(abox->sfr + ABOX_SPUS_CTRL0))
++			break;
++		dev_dbg(abox->dev, "domain did not power off, again\n");
++		msleep(20);
++	}
++	for (i = 1; i < refs; i++)
++		pm_runtime_get_noresume(abox->dev);
++	if (ret) {
++		dev_err(abox->dev, "power on failed: %d\n", ret);
++		return ret;
++	}
++	dev_dbg(abox->dev, "power cycled (%d refs, %d tries)\n", refs, try + 1);
++	return 0;
++}
++
++/*
++ * System sleep: genpd powers pd_abox off once all its devices are suspended,
++ * with the firmware running and CMU_ABOX losing its setup; the first A-Box
++ * register access after resume would hang the bus. Stop the firmware and
++ * save the CMU first, and boot it again on resume. Not with a PCM open yet:
++ * the firmware would lose the stream's setup.
++ */
++static int abox_suspend(struct device *dev)
++{
++	struct abox *abox = dev_get_drvdata(dev);
++
++	if (abox->substream[SNDRV_PCM_STREAM_PLAYBACK] ||
++	    abox->substream[SNDRV_PCM_STREAM_CAPTURE]) {
++		dev_info(dev, "a PCM is open, not suspending\n");
++		return -EBUSY;
++	}
++	mutex_lock(&abox->hw_lock);
++	if (abox->booted) {
++		abox_power_down(abox);
++		abox->suspended = true;
++	}
++	mutex_unlock(&abox->hw_lock);
++	return 0;
++}
++
++static void abox_resume_work(struct work_struct *work)
++{
++	struct abox *abox = container_of(work, struct abox, resume_work);
++
++	mutex_lock(&abox->hw_lock);
++	if (!abox_cycle_domain(abox))
++		abox_power_up(abox);
++	mutex_unlock(&abox->hw_lock);
++}
++
++static int abox_resume(struct device *dev)
++{
++	struct abox *abox = dev_get_drvdata(dev);
++	int ret = 0;
++
++	if (!abox->suspended)
++		return 0;
++	abox->suspended = false;
++	mutex_lock(&abox->hw_lock);
++	/*
++	 * If the suspend ended before genpd's noirq phase (aborted, or a
++	 * pm_test) the domain did not go off, and booting the firmware without
++	 * a power cycle hangs in its init. genpd refuses to power a domain off
++	 * until the system resume is complete, so cycle it from a freezable
++	 * work item, which only runs once tasks are thawed.
++	 */
++	if (readl(abox->sfr + ABOX_SPUS_CTRL0)) {
++		dev_info(dev, "domain stayed on, power cycling it after resume\n");
++		queue_work(system_freezable_wq, &abox->resume_work);
++	} else {
++		ret = abox_power_up(abox);
++	}
++	mutex_unlock(&abox->hw_lock);
++	return ret;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(abox_pm_ops, abox_suspend, abox_resume);
++
++static void abox_put_dev(void *data)
++{
++	put_device(data);
++}
++
++/* a device referenced by @prop (or the parent of that node) */
++static struct device *abox_find_dev(struct device *dev, const char *prop,
++				    bool parent)
++{
++	struct device_node *np = of_parse_phandle(dev->of_node, prop, 0);
++	struct platform_device *pdev;
++
++	if (np && parent) {
++		struct device_node *p = of_get_parent(np);
++
++		of_node_put(np);
++		np = p;
++	}
++	if (!np)
++		return NULL;
++	pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!pdev)
++		return NULL;
++	if (devm_add_action_or_reset(dev, abox_put_dev, &pdev->dev))
++		return NULL;
++	return &pdev->dev;
++}
++
+ static int abox_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1083,6 +1366,8 @@ static int abox_probe(struct platform_device *pdev)
+ 	abox->dev = dev;
+ 	init_completion(&abox->boot_done);
+ 	spin_lock_init(&abox->ipc_lock);
++	mutex_init(&abox->hw_lock);
++	INIT_WORK(&abox->resume_work, abox_resume_work);
+ 
+ 	abox->sfr = devm_platform_ioremap_resource_byname(pdev, "sfr");
+ 	if (IS_ERR(abox->sfr))
+@@ -1131,6 +1416,9 @@ static int abox_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "memory setup\n");
+ 
++	abox->irq = irq;
++	abox->pd_devs[0] = abox_find_dev(dev, "iommus", false);
++	abox->pd_devs[1] = abox_find_dev(dev, "pinctrl-0", true);
+ 	ret = devm_request_irq(dev, irq, abox_irq, 0, dev_name(dev), abox);
+ 	if (ret)
+ 		return ret;
+@@ -1159,6 +1447,7 @@ static struct platform_driver abox_driver = {
+ 	.driver = {
+ 		.name = "exynos8895-abox",
+ 		.of_match_table = abox_of_match,
++		.pm = pm_sleep_ptr(&abox_pm_ops),
+ 	},
+ 	.probe = abox_probe,
+ };
