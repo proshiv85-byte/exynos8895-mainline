@@ -126,6 +126,13 @@ cat "$A/caps.txt"
 grep -q '^/usr/bin/kwin_wayland ' "$A/caps.txt" && { echo "kwin_wayland still has a file capability" >&2; exit 1; }
 grep -q '^/usr/bin/newuidmap ' "$A/caps.txt" || { echo "newuidmap has no file capability (lost in the chroot copy?)" >&2; exit 1; }
 
+echo ">> ARMtix scripts from the overlay (the chroot can hold older copies)"
+# armtix-wifi: the overlay's copy sizes its window for KDE's scaling
+OVERLAY_BIN=${OVERLAY_HOME%/home/armtix}/usr/local/bin
+for f in armtix-wifi; do
+	"${SSH[@]}" "cat > $CHROOT/usr/local/bin/$f && chmod 755 $CHROOT/usr/local/bin/$f" < "$OVERLAY_BIN/$f"
+done
+
 echo ">> rootfs (streamed from $TARGET:$CHROOT, sanitized, xz)"
 {
 	printf '%s\n' $BLOBS $DEV_FILES
