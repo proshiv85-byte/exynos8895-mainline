@@ -1,0 +1,214 @@
+From 83c5cde20d5aef037efd6b2bf6bae22d1714a4ee Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 9 Dec 2026 16:32:43 +0000
+Subject: [PATCH 124/126] wifi: brcmfmac: pcie: stay associated in suspend with
+ an out-of-band host wake line
+
+PCIe firmware without wowl support (the "wowl" iovar) can still keep
+its association in system suspend and wake the host through an
+out-of-band line, as Broadcom's DHD driver does on phones: the BCM4361
+in the Galaxy S8 raises its GPIO 0 (host_wake_opt in the NVRAM) while
+the host is in D3 and a frame for it arrives. brcmfmac disconnected
+instead, so nothing on the network could wake the system.
+
+Take an optional "host-wake" GPIO from the device's DT node (an
+interrupt property on a PCI device node is taken as its INTx), arm its
+interrupt (level-high) as a wake source across system suspend (enabled
+after the D3 handshake, disabled on resume), and advertise WoWLAN
+"any" when it exists. With a WoWLAN configuration the suspend path
+then keeps the association (keep-alive) and only programs wowl when
+the firmware supports it.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../broadcom/brcm80211/brcmfmac/bus.h         |  3 +
+ .../broadcom/brcm80211/brcmfmac/cfg80211.c    | 18 ++++-
+ .../broadcom/brcm80211/brcmfmac/pcie.c        | 69 +++++++++++++++++++
+ 3 files changed, 88 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+index 70ed0184e..9e2719dd3 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+@@ -162,6 +162,8 @@ struct brcmf_bus_stats {
+  * @fwvid: firmware vendor-support identifier of the device.
+  * @always_use_fws_queue: bus wants use queue also when fwsignal is inactive.
+  * @wowl_supported: is wowl supported by bus driver.
++ * @wowl_oob_wake: the device wakes the host through an out-of-band line, so it
++ *	can stay associated in suspend without the firmware's wowl support.
+  * @ops: callbacks for this bus instance.
+  * @msgbuf: msgbuf protocol parameters provided by bus layer.
+  * @list: member used to add this bus instance to linked list.
+@@ -183,6 +185,7 @@ struct brcmf_bus {
+ 	enum brcmf_fwvendor fwvid;
+ 	bool always_use_fws_queue;
+ 	bool wowl_supported;
++	bool wowl_oob_wake;
+ 	bool removing;		/* device removal in progress; quiesce async work */
+ 	struct mutex bus_reset_lock;
+ 
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+index 872c48806..61ceda3f1 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -4320,8 +4320,13 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
+ 		brcmf_set_mpc(ifp, 1);
+ 
+ 	} else {
+-		/* Configure WOWL parameters */
+-		brcmf_configure_wowl(cfg, ifp, wowl);
++		/*
++		 * Configure WOWL parameters. Without firmware wowl support
++		 * (out-of-band wake only) the firmware just stays associated
++		 * and raises the host wake line for any frame for the host.
++		 */
++		if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL))
++			brcmf_configure_wowl(cfg, ifp, wowl);
+ 
+ 		/* Prevent disassociation due to inactivity with keep-alive */
+ 		brcmf_keepalive_start(ifp, 30);
+@@ -7616,6 +7621,11 @@ static int brcmf_setup_ifmodes(struct wiphy *wiphy, struct brcmf_if *ifp)
+ }
+ 
+ #ifdef CONFIG_PM
++/* firmware without wowl support, on a bus with an out-of-band host wake line */
++static const struct wiphy_wowlan_support brcmf_wowlan_oob_support = {
++	.flags = WIPHY_WOWLAN_ANY,
++};
++
+ static const struct wiphy_wowlan_support brcmf_wowlan_support = {
+ 	.flags = WIPHY_WOWLAN_MAGIC_PKT | WIPHY_WOWLAN_DISCONNECT,
+ 	.n_patterns = BRCMF_WOWL_MAXPATTERNS,
+@@ -7743,6 +7753,10 @@ static int brcmf_setup_wiphy(struct wiphy *wiphy, struct brcmf_if *ifp)
+ 
+ 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL))
+ 		brcmf_wiphy_wowl_params(wiphy, ifp);
++#ifdef CONFIG_PM
++	else if (drvr->bus_if->wowl_oob_wake)
++		wiphy->wowlan = &brcmf_wowlan_oob_support;
++#endif
+ 	err = brcmf_fil_cmd_data_get(ifp, BRCMF_C_GET_BANDLIST, &bandlist,
+ 				     sizeof(bandlist));
+ 	if (err) {
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index 51b00a90c..3e58c84d3 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -7,6 +7,8 @@
+ #include <linux/module.h>
+ #include <linux/firmware.h>
+ #include <linux/pci.h>
++#include <linux/gpio/consumer.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/vmalloc.h>
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
+@@ -355,6 +357,9 @@ struct brcmf_pciedev_info {
+ 	wait_queue_head_t mbdata_resp_wait;
+ 	bool mbdata_completed;
+ 	bool mbdata_ctrl_ring;
++	struct gpio_desc *oob_gpio;
++	int oob_irq;
++	atomic_t oob_armed;
+ 	bool irq_allocated;
+ 	bool wowl_enabled;
+ 	u8 dma_idx_sz;
+@@ -2490,6 +2495,41 @@ static const struct brcmf_pcie_drvdata drvdata[] = {
+ /* Forward declaration for pci_match_id() call */
+ static const struct pci_device_id brcmf_pcie_devid_table[];
+ 
++/*
++ * Out-of-band host wake ("host-wake-gpios" in the device tree; an interrupt
++ * property on a PCI device node would be taken as its INTx): the
++ * firmware raises it, level-triggered, while the host is in D3 and a frame
++ * for the host arrives. Armed only across system suspend, as a wake source.
++ */
++static irqreturn_t brcmf_pcie_oob_isr(int irq, void *arg)
++{
++	struct brcmf_pciedev_info *devinfo = arg;
++
++	if (atomic_xchg(&devinfo->oob_armed, 0))
++		disable_irq_nosync(irq);
++	pm_wakeup_dev_event(&devinfo->pdev->dev, 0, true);
++	return IRQ_HANDLED;
++}
++
++static void brcmf_pcie_oob_arm(struct brcmf_pciedev_info *devinfo)
++{
++	if (devinfo->oob_irq <= 0)
++		return;
++	enable_irq_wake(devinfo->oob_irq);
++	atomic_set(&devinfo->oob_armed, 1);
++	enable_irq(devinfo->oob_irq);
++}
++
++static void brcmf_pcie_oob_disarm(struct brcmf_pciedev_info *devinfo)
++{
++	if (devinfo->oob_irq <= 0)
++		return;
++	if (atomic_xchg(&devinfo->oob_armed, 0))
++		disable_irq(devinfo->oob_irq);
++	disable_irq_wake(devinfo->oob_irq);
++}
++
++
+ static int
+ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ {
+@@ -2571,6 +2611,25 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	bus->proto_type = BRCMF_PROTO_MSGBUF;
+ 	bus->chip = devinfo->coreid;
+ 	bus->wowl_supported = pci_pme_capable(pdev, PCI_D3hot);
++
++	devinfo->oob_gpio = gpiod_get_optional(&pdev->dev, "host-wake", GPIOD_ASIS);
++	if (IS_ERR(devinfo->oob_gpio))
++		devinfo->oob_gpio = NULL;
++	devinfo->oob_irq = devinfo->oob_gpio ? gpiod_to_irq(devinfo->oob_gpio) : 0;
++	if (devinfo->oob_irq > 0) {
++		ret = request_irq(devinfo->oob_irq, brcmf_pcie_oob_isr,
++				  IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN,
++				  "brcmf_pcie_host_wake", devinfo);
++		if (ret) {
++			brcmf_err(bus, "host-wake irq %d: %d\n", devinfo->oob_irq, ret);
++			devinfo->oob_irq = 0;
++			gpiod_put(devinfo->oob_gpio);
++			devinfo->oob_gpio = NULL;
++		} else {
++			device_init_wakeup(&pdev->dev, true);
++			bus->wowl_oob_wake = true;
++		}
++	}
+ 	bus->fwvid = drvdata[id->driver_data].vendor;
+ 	devinfo->fwseed = drvdata[id->driver_data].fw_seed;
+ 	dev_set_drvdata(&pdev->dev, bus);
+@@ -2643,6 +2702,14 @@ brcmf_pcie_remove(struct pci_dev *pdev)
+ 		return;
+ 
+ 	devinfo = bus->bus_priv.pcie->devinfo;
++	if (devinfo->oob_irq > 0) {
++		free_irq(devinfo->oob_irq, devinfo);
++		devinfo->oob_irq = 0;
++	}
++	if (devinfo->oob_gpio) {
++		gpiod_put(devinfo->oob_gpio);
++		devinfo->oob_gpio = NULL;
++	}
+ 	brcmf_pcie_bus_console_read(devinfo, false);
+ 	brcmf_pcie_fwcon_timer(devinfo, false);
+ 
+@@ -2709,6 +2776,7 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ 	}
+ 
+ 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
++	brcmf_pcie_oob_arm(devinfo);
+ 
+ 	return 0;
+ }
+@@ -2727,6 +2795,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ 	bus = dev_get_drvdata(dev);
+ 	devinfo = bus->bus_priv.pcie->devinfo;
+ 	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
++	brcmf_pcie_oob_disarm(devinfo);
+ 
+ 	/*
+ 	 * Check if device is still up and running, if so we are ready. After

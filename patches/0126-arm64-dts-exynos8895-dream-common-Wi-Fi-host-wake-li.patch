@@ -1,0 +1,51 @@
+From 2ba38ccc0f671b4d23a9c9f3fdddbbcabdc73b5d Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 13:04:54 +0000
+Subject: [PATCH 126/126] arm64: dts: exynos8895-dream-common: Wi-Fi host wake
+ line
+
+Describe the PCIe root port and the BCM4361 behind it, with the chip's
+out-of-band host wake (its GPIO 0, wired to gpa0-7, level-high as Samsung's
+driver uses it) as the device's "host-wake" GPIO and a wakeup source, so
+that brcmfmac can stay associated in system suspend and the network can
+wake the phone. (An interrupt property on the PCI device node would replace
+its INTx.)
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../dts/exynos/exynos8895-dream-common.dtsi   | 22 +++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+index 36ec925ce..4e6ea9fa3 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+@@ -834,6 +834,28 @@ &pcie_wifi0 {
+ 	pinctrl-0 = <&pcie0_clkreq &pcie0_perst>;
+ 
+ 	status = "okay";
++
++	/* the root port (bus 0, device 0) and the BCM4361 behind it (bus 1, device 0) */
++	pcie@0,0 {
++		reg = <0x0 0x0 0x0 0x0 0x0>;
++		#address-cells = <3>;
++		#size-cells = <2>;
++		device_type = "pci";
++		ranges;
++
++		wifi@0,0 {
++			compatible = "pci14e4,441f";
++			reg = <0x10000 0x0 0x0 0x0 0x0>;
++			/*
++			 * The chip's GPIO 0 (NVRAM host_wake_opt), raised (level-high) in D3
++			 * for the host. A GPIO: an interrupt property here would be the INTx.
++			 */
++			host-wake-gpios = <&gpa0 7 GPIO_ACTIVE_HIGH>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&wlan_host_wake>;
++			wakeup-source;
++		};
++	};
+ };
+ 
+ &pinctrl_alive {

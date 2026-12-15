@@ -28,7 +28,7 @@ As tested on the S8+:
 | CPUs (8 cores), RAM (the banks S-Boot reports: 3.5 GB usable on the S8+) | works, idle cores are powered down |
 | CPU frequency scaling | works: A53 455–1690 MHz, Mongoose 741–2314 MHz, via the APM firmware (needs the DVFS plugin, see below) |
 | GPU (Mali-G71 MP20) | works: `panfrost` + Mesa (OpenGL ES 3.1, OpenGL 3.1, reported as 3.3 for apps, see Rootfs notes), DVFS 260–546 MHz, sway renders on it |
-| WiFi (BCM4361) | works: scan and connect, 2.4 + 5 GHz, via `brcmfmac` (needs the Samsung firmware, see below) |
+| WiFi (BCM4361) | works: scan and connect, 2.4 + 5 GHz, via `brcmfmac` (needs the Samsung firmware, see below). Keeps its firmware and the connection through s2idle, and unicast traffic wakes the phone (tested on the S8 only) |
 | Thermal | works: CPU, GPU and ISP sensors, CPUs throttle at 80 °C (big) / 90 °C (little), shutdown at 115 °C; battery, charger and USB connector thermistors |
 | microSD | works: SD high-speed mode (41.6 MHz), reads ~18 MB/s, writes as fast as the card allows (~6 MB/s on mine). No UHS (1.8 V) modes yet |
 | Display | works: DRM driver (`exynosdrm`), GPU buffers flipped straight to the panel at 60 Hz; brightness (`/sys/class/backlight/panel`), screen off (`swaymsg "output * power off"`) |

@@ -1,0 +1,295 @@
+From b541d03b60dd92c2a371d0a144be698ff953899b Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 9 Dec 2026 11:01:25 +0000
+Subject: [PATCH 121/126] wifi: brcmfmac: pcie: send mailbox data over the
+ control ring on shared rev 6+
+
+PCIe firmware with shared version 6 or later expects host-to-device
+mailbox data (D3_INFORM, D0_INFORM, DS_ACK) as an H2D_MAILBOX_DATA
+message on the control submit ring, and answers with a D2H_MAILBOX_DATA
+message on the control completion ring, unless it sets
+PCIE_SHARED_USE_MAILBOX in the shared flags. brcmfmac only writes the
+mailbox word in shared memory, so this firmware never sees the D3
+request: suspend fails after 2 s with "Timeout on response for entering
+D3 substate" and the PCI core gets -EIO.
+
+Seen with the BCM4361 in the Samsung Galaxy S8 (Exynos 8895). Samsung's
+DHD driver picks the path by the same rule (shared revision >= 6 and no
+USE_MAILBOX flag); its logs on the stock-derived OS show the D3 ACK
+arriving through the control completion ring within a few milliseconds.
+
+Pick the path at init from the shared flags, add the two message types
+to msgbuf, and hand device-to-host mailbox data from the ring to the
+same handler as the shared-memory path.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../broadcom/brcm80211/brcmfmac/bus.h         |  3 +
+ .../broadcom/brcm80211/brcmfmac/msgbuf.c      | 73 +++++++++++++++++++
+ .../broadcom/brcm80211/brcmfmac/msgbuf.h      |  1 +
+ .../broadcom/brcm80211/brcmfmac/pcie.c        | 58 +++++++++++----
+ 4 files changed, 121 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+index 9371c1489..70ed0184e 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+@@ -121,6 +121,8 @@ struct brcmf_bus_ops {
+  * @max_flowrings: maximum number of tx flow rings supported.
+  * @max_submissionrings: maximum number of submission rings(h2d) supported.
+  * @max_completionrings: maximum number of completion rings(d2h) supported.
++ * @handle_mb_data: bus handler for device-to-host mailbox data that arrives as a
++ *	control completion message (PCIe shared version 6 and later).
+  */
+ struct brcmf_bus_msgbuf {
+ 	struct brcmf_commonring *commonrings[BRCMF_NROF_COMMON_MSGRINGS];
+@@ -130,6 +132,7 @@ struct brcmf_bus_msgbuf {
+ 	u16 max_flowrings;
+ 	u16 max_submissionrings;
+ 	u16 max_completionrings;
++	void (*handle_mb_data)(struct device *dev, u32 mb_data);
+ };
+ 
+ 
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+index 069ba7016..511c8a6b2 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -47,6 +47,8 @@
+ #define MSGBUF_TYPE_RX_CMPLT			0x12
+ #define MSGBUF_TYPE_LPBK_DMAXFER		0x13
+ #define MSGBUF_TYPE_LPBK_DMAXFER_CMPLT		0x14
++#define MSGBUF_TYPE_H2D_MAILBOX_DATA		0x23
++#define MSGBUF_TYPE_D2H_MAILBOX_DATA		0x24
+ 
+ #define NR_TX_PKTIDS				2048
+ #define NR_RX_PKTIDS				1024
+@@ -218,6 +220,19 @@ struct msgbuf_flowring_flush_resp {
+ 	__le32				rsvd0[3];
+ };
+ 
++struct msgbuf_h2d_mailbox_data {
++	struct msgbuf_common_hdr	msg;
++	__le32				mb_data;
++	__le32				rsvd0[7];
++};
++
++struct msgbuf_d2h_mailbox_data {
++	struct msgbuf_common_hdr	msg;
++	struct msgbuf_completion_hdr	compl_hdr;
++	__le32				mb_data;
++	__le32				rsvd0[2];
++};
++
+ struct brcmf_msgbuf_work_item {
+ 	struct list_head queue;
+ 	u32 flowid;
+@@ -1320,6 +1335,18 @@ brcmf_msgbuf_process_flow_ring_delete_response(struct brcmf_msgbuf *msgbuf,
+ }
+ 
+ 
++static void brcmf_msgbuf_process_d2h_mb_data(struct brcmf_msgbuf *msgbuf,
++					     void *buf)
++{
++	struct msgbuf_d2h_mailbox_data *mb = buf;
++	struct brcmf_bus *bus_if = msgbuf->drvr->bus_if;
++
++	if (bus_if->msgbuf->handle_mb_data)
++		bus_if->msgbuf->handle_mb_data(bus_if->dev,
++					       le32_to_cpu(mb->mb_data));
++}
++
++
+ static void brcmf_msgbuf_process_msgtype(struct brcmf_msgbuf *msgbuf, void *buf)
+ {
+ 	struct brcmf_pub *drvr = msgbuf->drvr;
+@@ -1358,6 +1385,10 @@ static void brcmf_msgbuf_process_msgtype(struct brcmf_msgbuf *msgbuf, void *buf)
+ 		brcmf_dbg(MSGBUF, "MSGBUF_TYPE_TX_STATUS\n");
+ 		brcmf_msgbuf_process_txstatus(msgbuf, buf);
+ 		break;
++	case MSGBUF_TYPE_D2H_MAILBOX_DATA:
++		brcmf_dbg(MSGBUF, "MSGBUF_TYPE_D2H_MAILBOX_DATA\n");
++		brcmf_msgbuf_process_d2h_mb_data(msgbuf, buf);
++		break;
+ 	case MSGBUF_TYPE_RX_CMPLT:
+ 		brcmf_dbg(MSGBUF, "MSGBUF_TYPE_RX_CMPLT\n");
+ 		brcmf_msgbuf_process_rx_complete(msgbuf, buf);
+@@ -1401,6 +1432,48 @@ static void brcmf_msgbuf_process_rx(struct brcmf_msgbuf *msgbuf,
+ }
+ 
+ 
++/**
++ * brcmf_proto_msgbuf_send_mb_data() - send host-to-device mailbox data as a
++ *	control ring message.
++ * @dev: bus device.
++ * @mb_data: mailbox data (BRCMF_H2D_HOST_* flags).
++ *
++ * PCIe firmware with shared version 6 and later, unless it asks for the
++ * mailbox in shared memory, takes mailbox data only this way.
++ *
++ * Return: 0 on success, a negative error code otherwise.
++ */
++int brcmf_proto_msgbuf_send_mb_data(struct device *dev, u32 mb_data)
++{
++	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
++	struct brcmf_msgbuf *msgbuf;
++	struct brcmf_commonring *commonring;
++	struct msgbuf_h2d_mailbox_data *request;
++	int err;
++
++	if (!bus_if->drvr || !bus_if->drvr->proto)
++		return -ENODEV;
++	msgbuf = (struct brcmf_msgbuf *)bus_if->drvr->proto->pd;
++
++	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
++	brcmf_commonring_lock(commonring);
++	request = brcmf_commonring_reserve_for_write(commonring);
++	if (!request) {
++		brcmf_commonring_unlock(commonring);
++		return -ENOMEM;
++	}
++
++	memset(request, 0, sizeof(*request));
++	request->msg.msgtype = MSGBUF_TYPE_H2D_MAILBOX_DATA;
++	request->mb_data = cpu_to_le32(mb_data);
++
++	err = brcmf_commonring_write_complete(commonring);
++	brcmf_commonring_unlock(commonring);
++
++	return err;
++}
++
++
+ int brcmf_proto_msgbuf_rx_trigger(struct device *dev)
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
+index 6a849f4a9..8d9827cac 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
+@@ -29,6 +29,7 @@ struct msgbuf_buf_addr {
+ };
+ 
+ int brcmf_proto_msgbuf_rx_trigger(struct device *dev);
++int brcmf_proto_msgbuf_send_mb_data(struct device *dev, u32 mb_data);
+ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid);
+ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr);
+ void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr);
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index b226faa8e..d539f23a2 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -215,12 +215,14 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
+ 						 BRCMF_PCIE_64_MB_INT_D2H7_DB0 | \
+ 						 BRCMF_PCIE_64_MB_INT_D2H7_DB1)
+ 
++#define BRCMF_PCIE_SHARED_VERSION_6		6
+ #define BRCMF_PCIE_SHARED_VERSION_7		7
+ #define BRCMF_PCIE_MIN_SHARED_VERSION		5
+ #define BRCMF_PCIE_MAX_SHARED_VERSION		BRCMF_PCIE_SHARED_VERSION_7
+ #define BRCMF_PCIE_SHARED_VERSION_MASK		0x00FF
+ #define BRCMF_PCIE_SHARED_DMA_INDEX		0x10000
+ #define BRCMF_PCIE_SHARED_DMA_2B_IDX		0x100000
++#define BRCMF_PCIE_SHARED_USE_MAILBOX		0x2000000
+ #define BRCMF_PCIE_SHARED_HOSTRDY_DB1		0x10000000
+ 
+ #define BRCMF_PCIE_FLAGS_HTOD_SPLIT		0x4000
+@@ -348,6 +350,7 @@ struct brcmf_pciedev_info {
+ 	struct brcmf_pcie_shared_info shared;
+ 	wait_queue_head_t mbdata_resp_wait;
+ 	bool mbdata_completed;
++	bool mbdata_ctrl_ring;
+ 	bool irq_allocated;
+ 	bool wowl_enabled;
+ 	u8 dma_idx_sz;
+@@ -770,6 +773,10 @@ brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *devinfo, u32 htod_mb_data)
+ 	u32 cur_htod_mb_data;
+ 	u32 i;
+ 
++	if (devinfo->mbdata_ctrl_ring)
++		return brcmf_proto_msgbuf_send_mb_data(&devinfo->pdev->dev,
++						       htod_mb_data);
++
+ 	shared = &devinfo->shared;
+ 	addr = shared->htod_mb_data_addr;
+ 	cur_htod_mb_data = brcmf_pcie_read_tcm32(devinfo, addr);
+@@ -799,21 +806,9 @@ brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *devinfo, u32 htod_mb_data)
+ }
+ 
+ 
+-static void brcmf_pcie_handle_mb_data(struct brcmf_pciedev_info *devinfo)
++static void brcmf_pcie_process_mb_data(struct brcmf_pciedev_info *devinfo,
++				       u32 dtoh_mb_data)
+ {
+-	struct brcmf_pcie_shared_info *shared;
+-	u32 addr;
+-	u32 dtoh_mb_data;
+-
+-	shared = &devinfo->shared;
+-	addr = shared->dtoh_mb_data_addr;
+-	dtoh_mb_data = brcmf_pcie_read_tcm32(devinfo, addr);
+-
+-	if (!dtoh_mb_data)
+-		return;
+-
+-	brcmf_pcie_write_tcm32(devinfo, addr, 0);
+-
+ 	brcmf_dbg(PCIE, "D2H_MB_DATA: 0x%04x\n", dtoh_mb_data);
+ 	if (dtoh_mb_data & BRCMF_D2H_DEV_DS_ENTER_REQ)  {
+ 		brcmf_dbg(PCIE, "D2H_MB_DATA: DEEP SLEEP REQ\n");
+@@ -834,6 +829,32 @@ static void brcmf_pcie_handle_mb_data(struct brcmf_pciedev_info *devinfo)
+ }
+ 
+ 
++static void brcmf_pcie_handle_mb_data(struct brcmf_pciedev_info *devinfo)
++{
++	struct brcmf_pcie_shared_info *shared;
++	u32 addr;
++	u32 dtoh_mb_data;
++
++	shared = &devinfo->shared;
++	addr = shared->dtoh_mb_data_addr;
++	dtoh_mb_data = brcmf_pcie_read_tcm32(devinfo, addr);
++
++	if (!dtoh_mb_data)
++		return;
++
++	brcmf_pcie_write_tcm32(devinfo, addr, 0);
++	brcmf_pcie_process_mb_data(devinfo, dtoh_mb_data);
++}
++
++
++static void brcmf_pcie_handle_ring_mb_data(struct device *dev, u32 mb_data)
++{
++	struct brcmf_bus *bus = dev_get_drvdata(dev);
++
++	brcmf_pcie_process_mb_data(bus->bus_priv.pcie->devinfo, mb_data);
++}
++
++
+ static void brcmf_pcie_bus_console_init(struct brcmf_pciedev_info *devinfo)
+ {
+ 	struct brcmf_pcie_shared_info *shared;
+@@ -1641,6 +1662,14 @@ brcmf_pcie_init_share_ram_info(struct brcmf_pciedev_info *devinfo,
+ 		return -EINVAL;
+ 	}
+ 
++	/* Shared version 6 and later move the mailbox data to the control rings */
++	devinfo->mbdata_ctrl_ring =
++		shared->version >= BRCMF_PCIE_SHARED_VERSION_6 &&
++		!(shared->flags & BRCMF_PCIE_SHARED_USE_MAILBOX);
++	brcmf_dbg(PCIE, "shared flags 0x%08x, mailbox data on the %s\n",
++		  shared->flags,
++		  devinfo->mbdata_ctrl_ring ? "control rings" : "shared memory");
++
+ 	/* check firmware support dma indicies */
+ 	if (shared->flags & BRCMF_PCIE_SHARED_DMA_INDEX) {
+ 		if (shared->flags & BRCMF_PCIE_SHARED_DMA_2B_IDX)
+@@ -2215,6 +2244,7 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
+ 
+ 	bus->msgbuf->rx_dataoffset = devinfo->shared.rx_dataoffset;
+ 	bus->msgbuf->max_rxbufpost = devinfo->shared.max_rxbufpost;
++	bus->msgbuf->handle_mb_data = brcmf_pcie_handle_ring_mb_data;
+ 	bus->msgbuf->max_flowrings = devinfo->shared.max_flowrings;
+ 
+ 	init_waitqueue_head(&devinfo->mbdata_resp_wait);
