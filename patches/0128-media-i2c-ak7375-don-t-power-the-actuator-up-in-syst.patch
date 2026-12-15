@@ -1,0 +1,34 @@
+From 7ea17cd8dd9ecd072b185a8c5f6b17bc77195ce2 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 15:11:52 +0000
+Subject: [PATCH 128/131] media: i2c: ak7375: don't power the actuator up in
+ system resume when unused
+
+System resume ran the runtime resume callback unconditionally: with the
+actuator runtime suspended it enabled the supplies and wrote to the chip
+behind runtime PM's back. Where the camera rails are off the write fails with
+-110 and the supplies stay on; either way the next runtime suspend is
+unbalanced. On the Galaxy S8 one s2idle cycle with the cameras closed left
+the rear actuator powered.
+
+Use pm_runtime_force_suspend() and pm_runtime_force_resume(), which leave a
+runtime suspended device alone.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/media/i2c/ak7375.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/media/i2c/ak7375.c b/drivers/media/i2c/ak7375.c
+index cfa8ff9c0..73fd5b4e6 100644
+--- a/drivers/media/i2c/ak7375.c
++++ b/drivers/media/i2c/ak7375.c
+@@ -372,7 +372,7 @@ static const struct of_device_id ak7375_of_table[] = {
+ MODULE_DEVICE_TABLE(of, ak7375_of_table);
+ 
+ static const struct dev_pm_ops ak7375_pm_ops = {
+-	SET_SYSTEM_SLEEP_PM_OPS(ak7375_vcm_suspend, ak7375_vcm_resume)
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	SET_RUNTIME_PM_OPS(ak7375_vcm_suspend, ak7375_vcm_resume, NULL)
+ };
+ 
