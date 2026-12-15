@@ -1,0 +1,124 @@
+From fc121116ea2139f821a91ca57bf25ec766105359 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 12:36:21 +0000
+Subject: [PATCH 116/119] interconnect: exynos: update the PM QoS request
+ outside the icc lock
+
+.set() runs with the interconnect lock held, and dev_pm_qos_update_request()
+takes the global device PM QoS mutex. A consumer whose frequency is limited
+by PM QoS takes them the other way round: a GPU devfreq limit (sysfs or
+cooling) runs the devfreq target with the PM QoS mutex held, and its OPP's
+opp-peak-kBps then calls icc_set_bw(). On the Exynos8895, with bandwidth
+requests on the CPU and GPU OPPs, this deadlocked cpufreq against a write to
+the GPU's min_freq, and the GPU scheduler behind them.
+
+Update the request from a work item. The bus frequency now follows shortly
+after the request instead of before .set() returns. Also cancel the work and
+remove the request when the driver is unbound.
+
+Tested on the Galaxy S8: 1984 changes of the GPU's frequency limits under
+CPU and GPU load; without this the phone hung at the first few.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/interconnect/samsung/exynos.c | 48 +++++++++++++++++++--------
+ 1 file changed, 34 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/interconnect/samsung/exynos.c b/drivers/interconnect/samsung/exynos.c
+index 22f4a077e..47d433b2e 100644
+--- a/drivers/interconnect/samsung/exynos.c
++++ b/drivers/interconnect/samsung/exynos.c
+@@ -14,6 +14,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_qos.h>
+ #include <linux/slab.h>
++#include <linux/workqueue.h>
+ 
+ #define EXYNOS_ICC_DEFAULT_BUS_CLK_RATIO	8
+ 
+@@ -25,9 +26,36 @@ struct exynos_icc_priv {
+ 	struct icc_node *node;
+ 
+ 	struct dev_pm_qos_request qos_req;
++	struct work_struct qos_work;
++	s32 min_freq;
+ 	u32 bus_clk_ratio;
+ };
+ 
++/*
++ * The interconnect core calls .set() with its lock held, and a PM QoS update
++ * takes the global device PM QoS lock. A consumer whose own frequency is
++ * changed by a PM QoS request (e.g. GPU devfreq limits or cooling) takes them in
++ * the opposite order when its OPP sets the bandwidth, so update the request from
++ * a work item, outside the interconnect lock.
++ */
++static void exynos_icc_qos_work(struct work_struct *work)
++{
++	struct exynos_icc_priv *priv = container_of(work, struct exynos_icc_priv,
++						    qos_work);
++	int ret;
++
++	ret = dev_pm_qos_update_request(&priv->qos_req,
++					READ_ONCE(priv->min_freq));
++	if (ret < 0)
++		dev_err(priv->dev, "failed to update PM QoS: %d\n", ret);
++}
++
++static void exynos_icc_set_min_freq(struct exynos_icc_priv *priv, s32 freq)
++{
++	WRITE_ONCE(priv->min_freq, freq);
++	queue_work(system_highpri_wq, &priv->qos_work);
++}
++
+ static struct icc_node *exynos_icc_get_parent(struct device_node *np)
+ {
+ 	struct of_phandle_args args;
+@@ -63,21 +91,9 @@ static int exynos_generic_icc_set(struct icc_node *src, struct icc_node *dst)
+ 	struct exynos_icc_priv *src_priv = src->data, *dst_priv = dst->data;
+ 	s32 src_freq = max(src->avg_bw, src->peak_bw) / src_priv->bus_clk_ratio;
+ 	s32 dst_freq = max(dst->avg_bw, dst->peak_bw) / dst_priv->bus_clk_ratio;
+-	int ret;
+-
+-	ret = dev_pm_qos_update_request(&src_priv->qos_req, src_freq);
+-	if (ret < 0) {
+-		dev_err(src_priv->dev, "failed to update PM QoS of %s (src)\n",
+-			src->name);
+-		return ret;
+-	}
+ 
+-	ret = dev_pm_qos_update_request(&dst_priv->qos_req, dst_freq);
+-	if (ret < 0) {
+-		dev_err(dst_priv->dev, "failed to update PM QoS of %s (dst)\n",
+-			dst->name);
+-		return ret;
+-	}
++	exynos_icc_set_min_freq(src_priv, src_freq);
++	exynos_icc_set_min_freq(dst_priv, dst_freq);
+ 
+ 	return 0;
+ }
+@@ -99,6 +115,8 @@ static void exynos_generic_icc_remove(struct platform_device *pdev)
+ 
+ 	icc_provider_deregister(&priv->provider);
+ 	icc_nodes_remove(&priv->provider);
++	cancel_work_sync(&priv->qos_work);
++	dev_pm_qos_remove_request(&priv->qos_req);
+ }
+ 
+ static int exynos_generic_icc_probe(struct platform_device *pdev)
+@@ -114,6 +132,7 @@ static int exynos_generic_icc_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	priv->dev = &pdev->dev;
++	INIT_WORK(&priv->qos_work, exynos_icc_qos_work);
+ 	platform_set_drvdata(pdev, priv);
+ 
+ 	provider = &priv->provider;
+@@ -176,6 +195,7 @@ static int exynos_generic_icc_probe(struct platform_device *pdev)
+ 
+ err_pmqos_del:
+ 	icc_nodes_remove(provider);
++	cancel_work_sync(&priv->qos_work);
+ 	dev_pm_qos_remove_request(&priv->qos_req);
+ 
+ 	return ret;

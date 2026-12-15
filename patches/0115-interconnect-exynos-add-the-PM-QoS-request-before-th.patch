@@ -1,0 +1,60 @@
+From 41a7670a067f816123cdbf295c98efa688b72a75 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 12:36:21 +0000
+Subject: [PATCH 115/119] interconnect: exynos: add the PM QoS request before
+ the node
+
+icc_node_add() calls the provider's .set() with the initial bandwidth,
+and .set() updates the PM QoS request, which was only added afterwards:
+
+  WARNING: drivers/base/power/qos.c:415 at __dev_pm_qos_update_request
+  exynos-generic-icc: failed to update PM QoS of bus-mif (src)
+
+Add the request first, and remove it after the nodes on errors.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/interconnect/samsung/exynos.c | 18 ++++++++++--------
+ 1 file changed, 10 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/interconnect/samsung/exynos.c b/drivers/interconnect/samsung/exynos.c
+index 8e8f56186..22f4a077e 100644
+--- a/drivers/interconnect/samsung/exynos.c
++++ b/drivers/interconnect/samsung/exynos.c
+@@ -143,16 +143,19 @@ static int exynos_generic_icc_probe(struct platform_device *pdev)
+ 				 &priv->bus_clk_ratio))
+ 		priv->bus_clk_ratio = EXYNOS_ICC_DEFAULT_BUS_CLK_RATIO;
+ 
+-	icc_node->data = priv;
+-	icc_node_add(icc_node, provider);
+-
+ 	/*
+-	 * Register a PM QoS request for the parent (devfreq) device.
++	 * Register a PM QoS request for the parent (devfreq) device. Adding the
++	 * node already sets its initial bandwidth, which updates the request.
+ 	 */
+ 	ret = dev_pm_qos_add_request(bus_dev, &priv->qos_req,
+ 				     DEV_PM_QOS_MIN_FREQUENCY, 0);
+-	if (ret < 0)
+-		goto err_node_del;
++	if (ret < 0) {
++		icc_node_destroy(pdev->id);
++		return ret;
++	}
++
++	icc_node->data = priv;
++	icc_node_add(icc_node, provider);
+ 
+ 	icc_parent_node = exynos_icc_get_parent(bus_dev->of_node);
+ 	if (IS_ERR(icc_parent_node)) {
+@@ -172,9 +175,8 @@ static int exynos_generic_icc_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ err_pmqos_del:
+-	dev_pm_qos_remove_request(&priv->qos_req);
+-err_node_del:
+ 	icc_nodes_remove(provider);
++	dev_pm_qos_remove_request(&priv->qos_req);
+ 
+ 	return ret;
+ }

@@ -1,0 +1,41 @@
+From 64627b6fc5a3ac613a2a45d873203b3414aea354 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 12:36:22 +0000
+Subject: [PATCH 117/119] dt-bindings: interconnect: exynos-bus: parent bus
+ without devfreq-events
+
+Samsung doesn't scale the Exynos8895's memory bus with a load monitor: the
+CPU clusters, the GPU and other blocks ask for a minimum frequency. Allow a
+parent bus without devfreq-events and vdd-supply when it is an interconnect
+provider; it follows the bandwidth its consumers request.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../bindings/interconnect/samsung,exynos-bus.yaml          | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/interconnect/samsung,exynos-bus.yaml b/Documentation/devicetree/bindings/interconnect/samsung,exynos-bus.yaml
+index 0203959c8..ab82626fd 100644
+--- a/Documentation/devicetree/bindings/interconnect/samsung,exynos-bus.yaml
++++ b/Documentation/devicetree/bindings/interconnect/samsung,exynos-bus.yaml
+@@ -180,7 +180,9 @@ properties:
+     maxItems: 4
+     description:
+       Devfreq-event device to monitor the current utilization of buses. Valid
+-      and required only for the parent bus devices.
++      only for the parent bus devices. A parent bus without it must have
++      '#interconnect-cells' and follows the bandwidth its interconnect
++      consumers request.
+ 
+   exynos,saturation-ratio:
+     $ref: /schemas/types.yaml#/definitions/uint32
+@@ -208,7 +210,8 @@ properties:
+ 
+   vdd-supply:
+     description:
+-      Main bus power rail. Valid and required only for the parent bus devices.
++      Main bus power rail. Valid only for the parent bus devices, and required
++      for those with devfreq-events.
+ 
+ required:
+   - compatible
