@@ -1,0 +1,67 @@
+From 7adff815551927c63c5059035cb46e9fc745ee31 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Tue, 15 Dec 2026 16:47:59 +0200
+Subject: [PATCH 127/127] Input: stmfts - sense again after system resume when
+ in use
+
+System resume powers the controller up the way probe does, which leaves
+it idle with sensing off. With the touchscreen open across a system
+sleep (a desktop session always has it open) nothing turned sensing back
+on, and touch stayed dead until the device was reopened.
+
+Turn sensing (and hover and the touch keys, when enabled) back on in
+resume when the input device is open, as input open does.
+
+Seen on the Galaxy S8+ (FTS8) once s2idle completed with Wi-Fi up.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/input/touchscreen/stmfts.c | 34 +++++++++++++++++++++++++++++-
+ 1 file changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/input/touchscreen/stmfts.c b/drivers/input/touchscreen/stmfts.c
+index 991c9aef6..5efa6ad21 100644
+--- a/drivers/input/touchscreen/stmfts.c
++++ b/drivers/input/touchscreen/stmfts.c
+@@ -920,8 +920,40 @@ static int stmfts_suspend(struct device *dev)
+ static int stmfts_resume(struct device *dev)
+ {
+ 	struct stmfts_data *sdata = dev_get_drvdata(dev);
++	struct i2c_client *client = sdata->client;
++	int err;
++
++	err = stmfts_power_on(sdata);
++	if (err)
++		return err;
++
++	/*
++	 * Powering on leaves the controller idle (sensing off), as at probe.
++	 * If the touchscreen was open across the suspend, sense again.
++	 */
++	guard(mutex)(&sdata->mutex);
++	if (!sdata->running)
++		return 0;
+ 
+-	return stmfts_power_on(sdata);
++	if (!sdata->fts8) {
++		err = i2c_smbus_write_byte(client, STMFTS_SLEEP_OUT);
++		if (err)
++			return err;
++	}
++
++	err = i2c_smbus_write_byte(client, STMFTS_MS_MT_SENSE_ON);
++	if (err)
++		return err;
++
++	if (sdata->hover_enabled &&
++	    i2c_smbus_write_byte(client, STMFTS_SS_HOVER_SENSE_ON))
++		dev_warn(dev, "failed to enable hover\n");
++
++	if (sdata->use_key &&
++	    i2c_smbus_write_byte(client, STMFTS_MS_KEY_SENSE_ON))
++		dev_warn(dev, "failed to enable touchkey\n");
++
++	return 0;
+ }
+ 
+ static const struct dev_pm_ops stmfts_pm_ops = {

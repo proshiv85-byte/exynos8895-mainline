@@ -1,0 +1,90 @@
+From 50a686397fd5291ec4bd24d80e2916cd6f390651 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 12:36:22 +0000
+Subject: [PATCH 118/127] PM / devfreq: exynos-bus: follow only interconnect
+ requests without a load monitor
+
+A parent bus without devfreq-events but with #interconnect-cells now uses the
+powersave governor: the lowest OPP, raised by the devfreq core to the highest
+minimum frequency the exynos-generic-icc provider requests. Buses with
+devfreq-events and passive buses work as before.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/devfreq/Kconfig      |  1 +
+ drivers/devfreq/exynos-bus.c | 29 ++++++++++++++++++++++++++++-
+ 2 files changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/devfreq/Kconfig b/drivers/devfreq/Kconfig
+index c999c4a1e..0bd18c310 100644
+--- a/drivers/devfreq/Kconfig
++++ b/drivers/devfreq/Kconfig
+@@ -80,6 +80,7 @@ config ARM_EXYNOS_BUS_DEVFREQ
+ 	depends on ARCH_EXYNOS || COMPILE_TEST
+ 	select DEVFREQ_GOV_SIMPLE_ONDEMAND
+ 	select DEVFREQ_GOV_PASSIVE
++	select DEVFREQ_GOV_POWERSAVE
+ 	select DEVFREQ_EVENT_EXYNOS_PPMU
+ 	select PM_DEVFREQ_EVENT
+ 	help
+diff --git a/drivers/devfreq/exynos-bus.c b/drivers/devfreq/exynos-bus.c
+index b9ea7ad2e..ac110ae09 100644
+--- a/drivers/devfreq/exynos-bus.c
++++ b/drivers/devfreq/exynos-bus.c
+@@ -370,6 +370,28 @@ static int exynos_bus_profile_init_passive(struct exynos_bus *bus,
+ 	return 0;
+ }
+ 
++/*
++ * Without a load monitor the bus only follows the minimum frequencies that its
++ * interconnect consumers ask for (PM QoS): the governor picks the lowest OPP
++ * and the devfreq core raises it to the highest request.
++ */
++static int exynos_bus_profile_init_requests(struct exynos_bus *bus,
++					    struct devfreq_dev_profile *profile)
++{
++	struct device *dev = bus->dev;
++
++	profile->target = exynos_bus_target;
++	profile->exit = exynos_bus_passive_exit;
++
++	bus->devfreq = devm_devfreq_add_device(dev, profile,
++					       DEVFREQ_GOV_POWERSAVE, NULL);
++	if (IS_ERR(bus->devfreq))
++		return dev_err_probe(dev, PTR_ERR(bus->devfreq),
++				     "failed to add devfreq device\n");
++
++	return 0;
++}
++
+ static int exynos_bus_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -378,7 +400,7 @@ static int exynos_bus_probe(struct platform_device *pdev)
+ 	struct exynos_bus *bus;
+ 	int ret, max_state;
+ 	unsigned long min_freq, max_freq;
+-	bool passive = false;
++	bool passive = false, requests = false;
+ 
+ 	if (!np) {
+ 		dev_err(dev, "failed to find devicetree node\n");
+@@ -400,6 +422,9 @@ static int exynos_bus_probe(struct platform_device *pdev)
+ 	if (node) {
+ 		of_node_put(node);
+ 		passive = true;
++	} else if (!of_property_present(np, "devfreq-events") &&
++		   of_property_present(np, "#interconnect-cells")) {
++		requests = true;
+ 	} else {
+ 		ret = exynos_bus_parent_parse_of(np, bus);
+ 		if (ret < 0)
+@@ -413,6 +438,8 @@ static int exynos_bus_probe(struct platform_device *pdev)
+ 
+ 	if (passive)
+ 		ret = exynos_bus_profile_init_passive(bus, profile);
++	else if (requests)
++		ret = exynos_bus_profile_init_requests(bus, profile);
+ 	else
+ 		ret = exynos_bus_profile_init(bus, profile);
+ 

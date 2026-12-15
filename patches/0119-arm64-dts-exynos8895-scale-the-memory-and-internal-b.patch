@@ -1,0 +1,375 @@
+From 38f2c75483beffd724d0561f9bbfd5075027a35f Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 12:36:22 +0000
+Subject: [PATCH 119/127] arm64: dts: exynos8895: scale the memory and internal
+ buses
+
+Nothing requested a memory (MIF) frequency, so the APM firmware left the DRAM
+on the slow switching clock: 3.8 GB/s copy bandwidth on four cores, and the
+GPU spent most of its time waiting for memory.
+
+Add exynos-bus devices on the ACPM MIF and INT clocks and bandwidth requests
+on the CPU and GPU OPPs, with the minimum MIF levels of Samsung's device tree
+(mif-perf tables of the CPU clusters, gpu_dvfs_table of the GPU): the highest
+request wins. MIF levels are the ECT's up to the boot rate (1794 MHz), INT
+follows the same requests from 178 MHz. opp-suspend on the GPU's lowest OPP
+drops its request while the GPU is suspended.
+
+Galaxy S8, Plasma Mobile app launcher, scripted swipes: 16-18 frames/s
+before, about 56 in motion after (the first figure includes the pauses
+between swipes); GPU time per frame 61 -> 16 ms; copy bandwidth up to
+14.6 GB/s with MIF held at 1794 MHz.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi | 141 +++++++++++++++++++++
+ 1 file changed, 141 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index fa3145d62..dcfa79a3c 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -103,6 +103,7 @@ cpu0: cpu@100 {
+ 			cpu-idle-states = <&little_cpu_sleep>;
+ 			#cooling-cells = <2>;
+ 			operating-points-v2 = <&cpucl1_opp_table>;
++			interconnects = <&bus_int &bus_mif>;
+ 		};
+ 
+ 		cpu1: cpu@101 {
+@@ -115,6 +116,7 @@ cpu1: cpu@101 {
+ 			cpu-idle-states = <&little_cpu_sleep>;
+ 			#cooling-cells = <2>;
+ 			operating-points-v2 = <&cpucl1_opp_table>;
++			interconnects = <&bus_int &bus_mif>;
+ 		};
+ 
+ 		cpu2: cpu@102 {
+@@ -127,6 +129,7 @@ cpu2: cpu@102 {
+ 			cpu-idle-states = <&little_cpu_sleep>;
+ 			#cooling-cells = <2>;
+ 			operating-points-v2 = <&cpucl1_opp_table>;
++			interconnects = <&bus_int &bus_mif>;
+ 		};
+ 
+ 		cpu3: cpu@103 {
+@@ -139,6 +142,7 @@ cpu3: cpu@103 {
+ 			cpu-idle-states = <&little_cpu_sleep>;
+ 			#cooling-cells = <2>;
+ 			operating-points-v2 = <&cpucl1_opp_table>;
++			interconnects = <&bus_int &bus_mif>;
+ 		};
+ 
+ 		cpu4: cpu@0 {
+@@ -151,6 +155,7 @@ cpu4: cpu@0 {
+ 			cpu-idle-states = <&big_cpu_sleep>;
+ 			#cooling-cells = <2>;
+ 			operating-points-v2 = <&cpucl0_opp_table>;
++			interconnects = <&bus_int &bus_mif>;
+ 		};
+ 
+ 		cpu5: cpu@1 {
+@@ -163,6 +168,7 @@ cpu5: cpu@1 {
+ 			cpu-idle-states = <&big_cpu_sleep>;
+ 			#cooling-cells = <2>;
+ 			operating-points-v2 = <&cpucl0_opp_table>;
++			interconnects = <&bus_int &bus_mif>;
+ 		};
+ 
+ 		cpu6: cpu@2 {
+@@ -175,6 +181,7 @@ cpu6: cpu@2 {
+ 			cpu-idle-states = <&big_cpu_sleep>;
+ 			#cooling-cells = <2>;
+ 			operating-points-v2 = <&cpucl0_opp_table>;
++			interconnects = <&bus_int &bus_mif>;
+ 		};
+ 
+ 		cpu7: cpu@3 {
+@@ -187,6 +194,7 @@ cpu7: cpu@3 {
+ 			cpu-idle-states = <&big_cpu_sleep>;
+ 			#cooling-cells = <2>;
+ 			operating-points-v2 = <&cpucl0_opp_table>;
++			interconnects = <&bus_int &bus_mif>;
+ 		};
+ 	};
+ 
+@@ -197,66 +205,79 @@ cpucl0_opp_table: opp-table-0 {
+ 
+ 		opp-741000000 {
+ 			opp-hz = /bits/ 64 <741000000>;
++			opp-peak-kBps = <6736000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-858000000 {
+ 			opp-hz = /bits/ 64 <858000000>;
++			opp-peak-kBps = <6736000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-962000000 {
+ 			opp-hz = /bits/ 64 <962000000>;
++			opp-peak-kBps = <6736000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-1066000000 {
+ 			opp-hz = /bits/ 64 <1066000000>;
++			opp-peak-kBps = <8736000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-1170000000 {
+ 			opp-hz = /bits/ 64 <1170000000>;
++			opp-peak-kBps = <8736000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-1261000000 {
+ 			opp-hz = /bits/ 64 <1261000000>;
++			opp-peak-kBps = <10816000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-1469000000 {
+ 			opp-hz = /bits/ 64 <1469000000>;
++			opp-peak-kBps = <13520000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-1703000000 {
+ 			opp-hz = /bits/ 64 <1703000000>;
++			opp-peak-kBps = <16224000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-1807000000 {
+ 			opp-hz = /bits/ 64 <1807000000>;
++			opp-peak-kBps = <21632000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-1937000000 {
+ 			opp-hz = /bits/ 64 <1937000000>;
++			opp-peak-kBps = <21632000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-2002000000 {
+ 			opp-hz = /bits/ 64 <2002000000>;
++			opp-peak-kBps = <24640000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-2158000000 {
+ 			opp-hz = /bits/ 64 <2158000000>;
++			opp-peak-kBps = <24640000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-2314000000 {
+ 			opp-hz = /bits/ 64 <2314000000>;
++			opp-peak-kBps = <28704000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 	};
+@@ -268,46 +289,55 @@ cpucl1_opp_table: opp-table-1 {
+ 
+ 		opp-455000000 {
+ 			opp-hz = /bits/ 64 <455000000>;
++			opp-peak-kBps = <3328000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-598000000 {
+ 			opp-hz = /bits/ 64 <598000000>;
++			opp-peak-kBps = <6736000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-715000000 {
+ 			opp-hz = /bits/ 64 <715000000>;
++			opp-peak-kBps = <10816000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-832000000 {
+ 			opp-hz = /bits/ 64 <832000000>;
++			opp-peak-kBps = <10816000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-949000000 {
+ 			opp-hz = /bits/ 64 <949000000>;
++			opp-peak-kBps = <13520000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-1053000000 {
+ 			opp-hz = /bits/ 64 <1053000000>;
++			opp-peak-kBps = <13520000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-1248000000 {
+ 			opp-hz = /bits/ 64 <1248000000>;
++			opp-peak-kBps = <13520000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-1456000000 {
+ 			opp-hz = /bits/ 64 <1456000000>;
++			opp-peak-kBps = <13520000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 
+ 		opp-1690000000 {
+ 			opp-hz = /bits/ 64 <1690000000>;
++			opp-peak-kBps = <16224000>;
+ 			clock-latency-ns = <500000>;
+ 		};
+ 	};
+@@ -317,25 +347,135 @@ gpu_opp_table: opp-table-2 {
+ 
+ 		opp-260000000 {
+ 			opp-hz = /bits/ 64 <260000000>;
++			opp-peak-kBps = <6736000>;
++			/* drop the bandwidth request while the GPU is suspended */
++			opp-suspend;
+ 		};
+ 
+ 		opp-338000000 {
+ 			opp-hz = /bits/ 64 <338000000>;
++			opp-peak-kBps = <16224000>;
+ 		};
+ 
+ 		opp-385000000 {
+ 			opp-hz = /bits/ 64 <385000000>;
++			opp-peak-kBps = <21632000>;
+ 		};
+ 
+ 		opp-455000000 {
+ 			opp-hz = /bits/ 64 <455000000>;
++			opp-peak-kBps = <24640000>;
+ 		};
+ 
+ 		opp-546000000 {
+ 			opp-hz = /bits/ 64 <546000000>;
++			opp-peak-kBps = <28704000>;
+ 		};
+ 	};
+ 
++	/*
++	 * Memory (MIF) and internal bus (INT) frequencies, set by the APM. There is
++	 * no load monitor: as in Samsung's kernel, the CPU clusters and the GPU ask
++	 * for a minimum MIF level per OPP (opp-peak-kBps, 16 bytes per MIF cycle),
++	 * and the highest request wins. INT follows the same requests.
++	 */
++	mif_opp_table: opp-table-mif {
++		compatible = "operating-points-v2";
++
++		opp-208000000 {
++			opp-hz = /bits/ 64 <208000000>;
++		};
++
++		opp-286000000 {
++			opp-hz = /bits/ 64 <286000000>;
++		};
++
++		opp-421000000 {
++			opp-hz = /bits/ 64 <421000000>;
++		};
++
++		opp-546000000 {
++			opp-hz = /bits/ 64 <546000000>;
++		};
++
++		opp-676000000 {
++			opp-hz = /bits/ 64 <676000000>;
++		};
++
++		opp-845000000 {
++			opp-hz = /bits/ 64 <845000000>;
++		};
++
++		opp-1014000000 {
++			opp-hz = /bits/ 64 <1014000000>;
++		};
++
++		opp-1352000000 {
++			opp-hz = /bits/ 64 <1352000000>;
++		};
++
++		opp-1540000000 {
++			opp-hz = /bits/ 64 <1540000000>;
++		};
++
++		opp-1794000000 {
++			opp-hz = /bits/ 64 <1794000000>;
++		};
++	};
++
++	int_opp_table: opp-table-int {
++		compatible = "operating-points-v2";
++
++		opp-178000000 {
++			opp-hz = /bits/ 64 <178000000>;
++		};
++
++		opp-267000000 {
++			opp-hz = /bits/ 64 <267000000>;
++		};
++
++		opp-333000000 {
++			opp-hz = /bits/ 64 <333000000>;
++		};
++
++		opp-400000000 {
++			opp-hz = /bits/ 64 <400000000>;
++		};
++
++		opp-533000000 {
++			opp-hz = /bits/ 64 <533000000>;
++		};
++
++		opp-667000000 {
++			opp-hz = /bits/ 64 <667000000>;
++		};
++	};
++
++	bus_mif: bus-mif {
++		compatible = "samsung,exynos-bus";
++		clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_MIF>;
++		clock-names = "bus";
++		/* the firmware can't report rates, start from the boot rate */
++		assigned-clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_MIF>;
++		assigned-clock-rates = <1794000000>;
++		operating-points-v2 = <&mif_opp_table>;
++		samsung,data-clock-ratio = <16>;
++		#interconnect-cells = <0>;
++	};
++
++	bus_int: bus-int {
++		compatible = "samsung,exynos-bus";
++		clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_INT>;
++		clock-names = "bus";
++		assigned-clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_INT>;
++		assigned-clock-rates = <667000000>;
++		operating-points-v2 = <&int_opp_table>;
++		/* 400 MHz for the highest MIF level */
++		samsung,data-clock-ratio = <72>;
++		#interconnect-cells = <0>;
++		interconnects = <&bus_mif>;
++	};
++
+ 	firmware {
+ 		acpm_ipc: power-management {
+ 			compatible = "samsung,exynos8895-acpm-ipc";
+@@ -1897,6 +2037,7 @@ gpu: gpu@13900000 {
+ 			/* clock and voltage are set by the APM firmware */
+ 			clocks = <&acpm_ipc EXYNOS8895_CLK_ACPM_DVFS_G3D>;
+ 			operating-points-v2 = <&gpu_opp_table>;
++			interconnects = <&bus_int &bus_mif>;
+ 			#cooling-cells = <2>;
+ 		};
+ 

@@ -1,0 +1,205 @@
+From 4b2c52893cd3352246d3a12ba8ba3006f0ab82a4 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 13:04:53 +0000
+Subject: [PATCH 120/127] PCI: exynos8895: take the link down for system sleep
+
+As the vendor driver does before every system sleep: PME_Turn_Off and the
+wait for L2/L3 Ready through the ELBI message registers, then PERST#
+asserted and the PHY off in suspend_noirq; the host is set up again in
+resume_noirq.
+
+The endpoint's supply stays on: on the Galaxy S8 it is WL_REG_ON of the
+BCM4361, which keeps its firmware through PERST# after the D3 handshake and
+shares the chip with Bluetooth. Track its state so that host_init doesn't
+enable it a second time after resume.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/pci/controller/dwc/pcie-exynos8895.c | 124 ++++++++++++++++++-
+ 1 file changed, 118 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/pci/controller/dwc/pcie-exynos8895.c b/drivers/pci/controller/dwc/pcie-exynos8895.c
+index 43172b267..2c7ff4fdc 100644
+--- a/drivers/pci/controller/dwc/pcie-exynos8895.c
++++ b/drivers/pci/controller/dwc/pcie-exynos8895.c
+@@ -37,9 +37,17 @@
+ #define PCIE_IRQ_TOE_EN_PULSE2		0x034
+ #define PCIE_IRQ_TOE_EN_LEVEL		0x038
+ #define PCIE_L1_BUG_FIX_ENABLE		0x038
++#define PCIE_APP_REQ_EXIT_L1		0x040
+ #define PCIE_ELBI_RDLH_LINKUP		0x074
+ #define PCIE_LTSSM_STATE		GENMASK(4, 0)
+ #define PCIE_LTSSM_L0			0x11
++#define PCIE_LTSSM_L2_IDLE		0x15
++#define IRQ_RADM_PM_TO_ACK		BIT(18)
++/* vendor exynos_pcie_send_pme_turn_off(): PME_Turn_Off message through these */
++#define PCIE_MSG_REQ			0x0a8
++#define PCIE_MSG_TYPE			0x0ac
++#define PCIE_MSG_CODE			0x0b0
++#define PCIE_MSG_HDR			0x0d0
+ #define PCIE_APP_REQ_EXIT_L1_MODE	0x0f4
+ #define APP_REQ_EXIT_L1_MODE		BIT(0)
+ #define L1_REQ_NAK_CONTROL_MASTER	BIT(4)
+@@ -125,6 +133,7 @@ struct exynos8895_pcie {
+ 	struct clk_bulk_data *clks;
+ 	int num_clks;
+ 	struct regulator *vpcie3v3;
++	bool vpcie3v3_on;
+ 	struct gpio_desc *perst;
+ };
+ 
+@@ -230,9 +239,13 @@ static int exynos8895_pcie_host_init(struct dw_pcie_rp *pp)
+ 	u32 val;
+ 	int ret;
+ 
+-	ret = regulator_enable(ep->vpcie3v3);
+-	if (ret)
+-		return ret;
++	/* still on after a system sleep: the endpoint kept its power */
++	if (!ep->vpcie3v3_on) {
++		ret = regulator_enable(ep->vpcie3v3);
++		if (ret)
++			return ret;
++		ep->vpcie3v3_on = true;
++	}
+ 
+ 	regmap_update_bits(ep->pmu, PMU_PCIE_PHY_CONTROL, PMU_PCIE_PHY_ENABLE,
+ 			   PMU_PCIE_PHY_ENABLE);
+@@ -276,14 +289,23 @@ static int exynos8895_pcie_host_init(struct dw_pcie_rp *pp)
+ 	return 0;
+ }
+ 
++/* PERST# asserted and the PHY off; the endpoint's power stays as it is */
++static void exynos8895_pcie_link_power_down(struct exynos8895_pcie *ep)
++{
++	gpiod_set_value_cansleep(ep->perst, 1);
++	regmap_update_bits(ep->pmu, PMU_PCIE_PHY_CONTROL, PMU_PCIE_PHY_ENABLE, 0);
++}
++
+ static void exynos8895_pcie_host_deinit(struct dw_pcie_rp *pp)
+ {
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+ 	struct exynos8895_pcie *ep = to_exynos8895_pcie(pci);
+ 
+-	gpiod_set_value_cansleep(ep->perst, 1);
+-	regmap_update_bits(ep->pmu, PMU_PCIE_PHY_CONTROL, PMU_PCIE_PHY_ENABLE, 0);
+-	regulator_disable(ep->vpcie3v3);
++	exynos8895_pcie_link_power_down(ep);
++	if (ep->vpcie3v3_on) {
++		regulator_disable(ep->vpcie3v3);
++		ep->vpcie3v3_on = false;
++	}
+ }
+ 
+ /* MSIs are not wired up yet, endpoints fall back to INTx */
+@@ -322,6 +344,58 @@ static bool exynos8895_pcie_link_up(struct dw_pcie *pci)
+ 	return state >= 0x0d && state <= 0x14;
+ }
+ 
++static bool exynos8895_pcie_wait_elbi(void __iomem *reg, u32 mask, u32 val)
++{
++	unsigned int t;
++
++	for (t = 0; t < 2000; t++) {
++		if ((readl(reg) & mask) == val)
++			return true;
++		udelay(10);
++	}
++	return false;
++}
++
++/*
++ * PME_Turn_Off and the wait for L2/L3 Ready, as the vendor driver does it
++ * through the ELBI message registers; the system power sequencer expects the
++ * link down before system sleep.
++ */
++static void exynos8895_pcie_pme_turn_off(struct dw_pcie_rp *pp)
++{
++	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++	void __iomem *elbi = pci->elbi_base;
++	u32 val;
++
++	writel(IRQ_RADM_PM_TO_ACK, elbi + PCIE_IRQ_PULSE);
++
++	writel(1, elbi + PCIE_APP_REQ_EXIT_L1);
++	val = readl(elbi + PCIE_APP_REQ_EXIT_L1_MODE);
++	val &= ~APP_REQ_EXIT_L1_MODE;
++	val |= L1_REQ_NAK_CONTROL_MASTER;
++	writel(val, elbi + PCIE_APP_REQ_EXIT_L1_MODE);
++
++	writel(0, elbi + PCIE_MSG_REQ);
++	writel(0x01, elbi + PCIE_MSG_TYPE);
++	writel(0x13, elbi + PCIE_MSG_CODE);
++	writel(0x19, elbi + PCIE_MSG_HDR);
++	writel(1, elbi + PCIE_MSG_REQ);
++
++	if (!exynos8895_pcie_wait_elbi(elbi + PCIE_IRQ_PULSE, IRQ_RADM_PM_TO_ACK,
++				       IRQ_RADM_PM_TO_ACK))
++		dev_warn(pci->dev, "no PME_TO_Ack\n");
++
++	writel(0, elbi + PCIE_APP_REQ_EXIT_L1);
++	if (!exynos8895_pcie_wait_elbi(elbi + PCIE_ELBI_RDLH_LINKUP, PCIE_LTSSM_STATE,
++				       PCIE_LTSSM_L2_IDLE))
++		dev_warn(pci->dev, "no L2/L3 Ready, LTSSM %#lx\n",
++			 readl(elbi + PCIE_ELBI_RDLH_LINKUP) & PCIE_LTSSM_STATE);
++
++	writel(1, elbi + PCIE_APP_REQ_EXIT_L1);
++	writel(0, elbi + PCIE_MSG_REQ);
++	writel(0, elbi + PCIE_APP_REQ_EXIT_L1);
++}
++
+ static const struct dw_pcie_ops exynos8895_dw_pcie_ops = {
+ 	.start_link = exynos8895_pcie_start_link,
+ 	.stop_link = exynos8895_pcie_stop_link,
+@@ -438,6 +512,43 @@ static void exynos8895_pcie_clip_bar(struct pci_dev *pdev)
+ }
+ DECLARE_PCI_FIXUP_HEADER(PCI_ANY_ID, PCI_ANY_ID, exynos8895_pcie_clip_bar);
+ 
++/*
++ * Link down and PHY off for system sleep, as the vendor driver does. Not
++ * dw_pcie_suspend_noirq(): it skips everything unless all devices below can
++ * go to D3cold, and the link has to be down either way.
++ */
++static int exynos8895_pcie_suspend_noirq(struct device *dev)
++{
++	struct exynos8895_pcie *ep = dev_get_drvdata(dev);
++	struct dw_pcie *pci = &ep->pci;
++
++	if (dw_pcie_link_up(pci))
++		exynos8895_pcie_pme_turn_off(&pci->pp);
++
++	dw_pcie_stop_link(pci);
++	/*
++	 * Like the vendor driver, keep the endpoint powered (WL_REG_ON on the
++	 * Galaxy S8): after its D3 handshake the BCM4361 keeps its firmware
++	 * through PERST#, and its Bluetooth core shares the chip.
++	 */
++	exynos8895_pcie_link_power_down(ep);
++	pci->suspended = true;
++
++	return 0;
++}
++
++static int exynos8895_pcie_resume_noirq(struct device *dev)
++{
++	struct exynos8895_pcie *ep = dev_get_drvdata(dev);
++
++	return dw_pcie_resume_noirq(&ep->pci);
++}
++
++static const struct dev_pm_ops exynos8895_pcie_pm_ops = {
++	NOIRQ_SYSTEM_SLEEP_PM_OPS(exynos8895_pcie_suspend_noirq,
++				  exynos8895_pcie_resume_noirq)
++};
++
+ static const struct of_device_id exynos8895_pcie_of_match[] = {
+ 	{ .compatible = "samsung,exynos8895-pcie" },
+ 	{ }
+@@ -450,6 +561,7 @@ static struct platform_driver exynos8895_pcie_driver = {
+ 		.name = "exynos8895-pcie",
+ 		.of_match_table = exynos8895_pcie_of_match,
+ 		.suppress_bind_attrs = true,
++		.pm = pm_sleep_ptr(&exynos8895_pcie_pm_ops),
+ 	},
+ };
+ module_platform_driver(exynos8895_pcie_driver);

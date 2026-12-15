@@ -1,0 +1,59 @@
+From 3cb7756669445ef15d3abf87d16859e750642b85 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 9 Dec 2026 11:12:17 +0000
+Subject: [PATCH 122/127] wifi: brcmfmac: pcie: hot resume after D3cold when
+ the firmware kept running
+
+brcmf_pcie_pm_leave_D3() takes a non-zero interrupt mask as the sign
+that the device kept its state, and re-probes (downloading the firmware
+again) otherwise. When the host asserts PERST# in system sleep, the
+endpoint's PCIe core registers reset, so the mask reads 0 even though
+the firmware acknowledged D3 and is still running in RAM.
+
+Also accept the case where the D3 handshake completed and the shared
+area address the firmware left at the end of RAM is unchanged. With
+mailbox data on the control rings, skip D0_INFORM as Samsung's DHD
+does for this firmware; the host-ready doorbell wakes it.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../broadcom/brcm80211/brcmfmac/pcie.c         | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index d539f23a2..e72f79ed4 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -2700,6 +2700,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ 	struct brcmf_pciedev_info *devinfo;
+ 	struct brcmf_bus *bus;
+ 	struct pci_dev *pdev;
++	u32 intmask;
+ 	int err;
+ 
+ 	brcmf_dbg(PCIE, "Enter\n");
+@@ -2708,10 +2709,21 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ 	devinfo = bus->bus_priv.pcie->devinfo;
+ 	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
+ 
+-	/* Check if device is still up and running, if so we are ready */
+-	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask) != 0) {
++	/*
++	 * Check if device is still up and running, if so we are ready. After
++	 * PERST# (D3cold) the PCIe core registers are back at their reset
++	 * values, but firmware that acknowledged D3 is still running: its
++	 * shared area address is still at the end of RAM.
++	 */
++	intmask = brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask);
++	if ((intmask != 0 && intmask != (u32)~0) ||
++	    (devinfo->mbdata_completed &&
++	     brcmf_pcie_read_ram32(devinfo, devinfo->ci->ramsize - 4) ==
++	     devinfo->shared.tcm_base_address)) {
+ 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
+-		if (brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D0_INFORM))
++		/* the firmware that takes mailbox data on the rings needs no D0_INFORM */
++		if (!devinfo->mbdata_ctrl_ring &&
++		    brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D0_INFORM))
+ 			goto cleanup;
+ 		brcmf_dbg(PCIE, "Hot resume, continue....\n");
+ 		devinfo->state = BRCMFMAC_PCIE_STATE_UP;

@@ -1,7 +1,7 @@
 From 435bc268e62c74eada9f24331ed8fa44fcb3b816 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Mon, 14 Dec 2026 11:07:11 +0000
-Subject: [PATCH 099/114] Input: stmfts - check the controller is there before
+Subject: [PATCH 099/127] Input: stmfts - check the controller is there before
  requesting the interrupt
 
 The Galaxy S8 comes with either an S6SY761 or an STM FTS touch

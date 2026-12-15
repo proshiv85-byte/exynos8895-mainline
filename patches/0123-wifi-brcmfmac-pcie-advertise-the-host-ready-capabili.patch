@@ -1,0 +1,60 @@
+From 5d00a00a67be293eafe2f40baf49d38257250bf7 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 9 Dec 2026 16:22:57 +0000
+Subject: [PATCH 123/127] wifi: brcmfmac: pcie: advertise the host-ready
+ capability to shared rev 6+ firmware
+
+Firmware with PCIe shared version 6 or later reads a host capability
+word from the shared area: the IPC version the host uses and, among
+others, HOSTCAP_H2D_ENABLE_HOSTRDY. brcmfmac never wrote it, so the
+firmware runs with the defaults and ignores the host-ready doorbell
+("pciedev_handle_hostready_intr Hostready Enabled?N" in its console).
+After D3cold that doorbell is what makes it serve the rings again: on
+the BCM4361 of the Galaxy S8 every command timed out after a resume
+that kept the firmware running.
+
+Write the version and, if the firmware sets PCIE_SHARED_HOSTRDY_DB1,
+the host-ready capability, as Broadcom's DHD driver does.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../broadcom/brcm80211/brcmfmac/pcie.c        | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index e72f79ed4..51b00a90c 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -239,6 +239,10 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
+ #define BRCMF_SHARED_DMA_SCRATCH_ADDR_OFFSET	56
+ #define BRCMF_SHARED_DMA_RINGUPD_LEN_OFFSET	64
+ #define BRCMF_SHARED_DMA_RINGUPD_ADDR_OFFSET	68
++#define BRCMF_SHARED_HOST_CAP_OFFSET		84
++
++#define BRCMF_HOSTCAP_PCIEAPI_VERSION_MASK	0x000000FF
++#define BRCMF_HOSTCAP_H2D_ENABLE_HOSTRDY	0x00000400
+ 
+ #define BRCMF_RING_H2D_RING_COUNT_OFFSET	0
+ #define BRCMF_RING_D2H_RING_COUNT_OFFSET	1
+@@ -1670,6 +1674,21 @@ brcmf_pcie_init_share_ram_info(struct brcmf_pciedev_info *devinfo,
+ 		  shared->flags,
+ 		  devinfo->mbdata_ctrl_ring ? "control rings" : "shared memory");
+ 
++	/*
++	 * Tell shared version 6+ firmware the IPC version in use and, when it
++	 * supports it, that the host rings the host-ready doorbell: firmware
++	 * that went through D3cold waits for that doorbell before it serves
++	 * the rings again, and ignores it unless the capability was set.
++	 */
++	if (shared->version >= BRCMF_PCIE_SHARED_VERSION_6) {
++		u32 host_cap = shared->version & BRCMF_HOSTCAP_PCIEAPI_VERSION_MASK;
++
++		if (shared->flags & BRCMF_PCIE_SHARED_HOSTRDY_DB1)
++			host_cap |= BRCMF_HOSTCAP_H2D_ENABLE_HOSTRDY;
++		brcmf_pcie_write_tcm32(devinfo, sharedram_addr +
++				       BRCMF_SHARED_HOST_CAP_OFFSET, host_cap);
++	}
++
+ 	/* check firmware support dma indicies */
+ 	if (shared->flags & BRCMF_PCIE_SHARED_DMA_INDEX) {
+ 		if (shared->flags & BRCMF_PCIE_SHARED_DMA_2B_IDX)
