@@ -27,6 +27,12 @@ endif
 CPPFLAGS += $(EXTRA_CPPFLAGS) -DIMAGE_PATH='"$(abspath $(PAYLOAD))"' -I.
 CFLAGS := -O2 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
 	-mgeneral-regs-only -mstrict-align -fno-asynchronous-unwind-tables -Wall
+# Set UPLOAD=1 to make crashes (panic, watchdog, forced reset) stop in
+# S-Boot's upload mode; needs S-Boot's debug level (PARAM DEBUG_LEVEL) at MI or HI
+UPLOAD ?= 0
+ifeq ($(UPLOAD),1)
+CPPFLAGS += -DUPLOAD_ON_CRASH
+endif
 ifeq ($(DEV_RECOVERY),1)
 CPPFLAGS += -DDEV_RECOVERY
 endif

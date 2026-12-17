@@ -308,6 +308,15 @@ static void set_initrd(struct dtb_info *our, struct dtb_info *sb)
 	write_cells(our->iend, 2, end);
 }
 
+/* S-Boot's DTB: the x0 it entered the shim with, if that holds one */
+volatile u8 *sboot_dtb(u64 x0, u64 fallback)
+{
+	if (x0 >= 0x80000000ULL && x0 < 0x100000000ULL && !(x0 & 7) &&
+	    fdt_ok((const volatile u8 *)x0))
+		return (volatile u8 *)x0;
+	return (volatile u8 *)fallback;
+}
+
 /* the dtb_table entry of the board S-Boot was built for */
 const struct dtb_entry *dtb_select(volatile u8 *sboot)
 {

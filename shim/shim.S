@@ -38,6 +38,7 @@
 #define PMU_INFORM3		0x1648080c
 #define SEC_POWER_RESET		0x12345678
 #define SEC_REASON_RECOVERY	0x12345674
+#define SEC_WATCHDOG_MAGIC	0xac9e		/* INFORM2: S-Boot treats the reset as a crash */
 
 #define SBOOT_DTB		0x8a000000
 /* the DTBs' slots at DTB_DEST, room for 4 */
@@ -59,6 +60,7 @@ _head:
 	.long	0			/* res5 */
 
 start:
+	mov	x20, x0			/* S-Boot's DTB pointer, per the arm64 boot protocol */
 	/* a stack for boot.c, inside the shim below IMAGE_DEST */
 	adrp	x4, stack_top
 	add	x4, x4, :lo12:stack_top
@@ -68,10 +70,22 @@ start:
 	ldr	w5, =DECON_TRIG_VAL
 	str	w5, [x4]
 
+#ifdef UPLOAD_ON_CRASH
+	/*
+	 * A clean reboot rewrites INFORM2 (reboot-mode-inform2 in the DT);
+	 * any other reset finds this and S-Boot enters upload mode.
+	 */
+	ldr	x4, =PMU_INFORM2
+	ldr	w5, =SEC_WATCHDOG_MAGIC
+	str	w5, [x4]
+#endif
+
 #ifdef DEV_RECOVERY
+#ifndef UPLOAD_ON_CRASH
 	ldr	x4, =PMU_INFORM2
 	ldr	w5, =SEC_POWER_RESET
 	str	w5, [x4]
+#endif
 	ldr	x4, =PMU_INFORM3
 	ldr	w5, =SEC_REASON_RECOVERY
 	str	w5, [x4]
@@ -138,8 +152,13 @@ start:
 	b.hi	2b
 #endif
 
+	/* S-Boot's DTB: x0 at entry if it holds one, else SBOOT_DTB: x20 */
+	mov	x0, x20
+	ldr	x1, =SBOOT_DTB
+	bl	sboot_dtb
+	mov	x20, x0
+
 	/* the slot of the board's DTB (dtb_select() in boot.c): x19 */
-	ldr	x0, =SBOOT_DTB
 	bl	dtb_select
 	adrp	x1, dtb_table
 	add	x1, x1, :lo12:dtb_table
@@ -151,7 +170,7 @@ start:
 
 	/* filled in from S-Boot's */
 	mov	x0, x19
-	ldr	x1, =SBOOT_DTB
+	mov	x1, x20
 	bl	dtb_fill
 
 	/*
