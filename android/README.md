@@ -1,18 +1,20 @@
 # AOSP on the mainline kernel (test setup)
 
-> Status and next steps: [STATUS.md](STATUS.md)
+> Status and next steps: [STATUS.md](STATUS.md). AOSP 17 built from source with its own
+> device tree, the newer way to run Android here: [aosp/](aosp/README.md).
 
 > [!WARNING]
 > **Experimental.** This boots the dream2lte AOSP 17 ROM (made for Samsung's
-> 4.4 kernel) on this mainline kernel for testing. `/data` is a tmpfs, so
-> nothing persists and every boot is a first boot. Keep TWRP and the stock
-> AOSP boot image around.
+> 4.4 kernel) on this mainline kernel for testing. `/data` is USERDATA,
+> **unencrypted** (`install.sh --wipe-data` erases it once; anything else on
+> USERDATA, ARMtix included, is lost). Keep TWRP and the stock AOSP boot image
+> around.
 
 Nothing in SYSTEM or VENDOR is changed, and no AOSP rebuild is needed. The
 test setup consists of:
 
 - **a boot image** (`build.sh`): the kernel with Android options
-  ([`kernel.fragment`](kernel.fragment) on top of `config/dream2lte.fragment`,
+  ([`kernel.fragment`](kernel.fragment) on top of `config/exynos8895.fragment`,
   built into `build-android/`), the stock AOSP ramdisk with a first-stage
   fstab and debug props from [`ramdisk/`](ramdisk), and a test DTB.
 - **files on `/metadata`** (HIDDEN partition, `install.sh`):
@@ -33,7 +35,9 @@ mainline can't reach) is never mounted:
   write a "wipe data" command to MISC for TWRP to act on.
 - The first-stage fstab mounts SYSTEM, VENDOR and METADATA (HIDDEN) through
   `/dev/block/by-name`, and EFS read-only.
-- `/data` is a tmpfs, mounted at `late-fs`.
+- `/data` is USERDATA, ext4 without file encryption (the stock fstab's FBE needs the
+  TEE keystore, which can't run on mainline): an entry in the fstab overlay, marked
+  `formattable`, so Android formats it after `install.sh --wipe-data`.
 - `DEV_RECOVERY=1` (the default) makes every reset of the new kernel land in
   TWRP. Reboot-to-bootloader also goes to TWRP (test DTB), so the ramoops
   log survives (`tools/getlog.sh`).
@@ -112,10 +116,10 @@ restart loops, no Wi-Fi. After: 5.3% janky, median 11 ms, 0 missed frames, no lo
   odrefresh logged "Userfaultfd GC check failed", rejected all of them, recompiled the boot
   image into the tmpfs `/data` on every boot, and apps had only their vdex. Now
   `CONFIG_USERFAULTFD=y` ([`kernel.fragment`](kernel.fragment)): "Boot images on /system OK".
-- **Launcher3/SystemUI** ship only verify-compiled, and `/data` starts empty on every
-  boot: [`init/postboot.sh`](init/postboot.sh) AOT-compiles SystemUI, Launcher3, Settings
-  and the keyboard (`speed`, ~20 s) after `sys.boot_completed` and restarts them.
-- **zram swap** (1.5 GB, lz4): there was none, with `/data` itself in RAM.
+- **Launcher3/SystemUI** ship only verify-compiled: [`init/postboot.sh`](init/postboot.sh)
+  AOT-compiles SystemUI, Launcher3, Settings and the keyboard (`speed`, ~20 s) after
+  `sys.boot_completed` and restarts them, once per ROM build.
+- **zram swap** (1.5 GB, lz4): there was none.
 - **Restart loops stopped** in `mainline.rc`: camera provider, `lhd`, RIL (`ril-daemon*`,
   `cbd`), `mobicore` (Samsung TEE). The radio HALs are taken out of the vendor manifest
   (install.sh generates `/metadata/mainline/vendor-manifest.xml` from the VENDOR
@@ -129,7 +133,7 @@ restart loops, no Wi-Fi. After: 5.3% janky, median 11 ms, 0 missed frames, no lo
   `/vendor/etc/wifi`). The vendor's bcmdhd Wi-Fi HAL needs Broadcom's private nl80211
   vendor commands (`wifi_start_hal failed`, -EOPNOTSUPP), so its VINTF fragment is
   covered by an empty one: without IWifi the framework uses wificond and wpa_supplicant.
-  Scans 2.4 and 5 GHz; saved networks don't survive a reboot (tmpfs `/data`).
+  Scans 2.4 and 5 GHz.
 - **App open/close lag** (icon tap + Home, 8 rounds; `dumpsys SurfaceFlinger --timestats`):
   SurfaceFlinger composes every frame on the GPU (client composition) and missed 15% of
   the transition frames at 1440x2960, with ~20% janky timeline frames. Two changes:

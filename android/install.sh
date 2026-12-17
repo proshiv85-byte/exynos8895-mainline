@@ -8,18 +8,23 @@
 #    overlaid onto /vendor/lib64 at early-init
 #  - BOOT: out/android/boot-android.img (android/build.sh), verified
 #
-#   android/install.sh [--no-flash] [--no-reboot]
+#   android/install.sh [--no-flash] [--no-reboot] [--wipe-data]
 #
-# SYSTEM, VENDOR and USERDATA are not written. To go back, write the stock
-# boot image to BOOT (sda7) from TWRP.
+# /data is USERDATA, unencrypted ext4 (the stock fstab's file encryption needs the
+# TEE keystore, which mainline can't run). --wipe-data (TWRP only) erases its start:
+# Android formats it at the next boot ("formattable"). Needed once, and whenever
+# USERDATA holds something else (ARMtix's root filesystem, a stock encrypted /data).
+# SYSTEM and VENDOR are not written. To go back, write the stock boot image to BOOT
+# (sda7) from TWRP and format USERDATA there.
 set -e
 cd "$(dirname "$0")/.."
-FLASH=1 REBOOT=1
+FLASH=1 REBOOT=1 WIPE=0
 for a in "$@"; do
 	case $a in
 	--no-flash) FLASH=0 ;;
 	--no-reboot) REBOOT=0 ;;
-	*) echo "usage: $0 [--no-flash] [--no-reboot]" >&2; exit 1 ;;
+	--wipe-data) WIPE=1 ;;
+	*) echo "usage: $0 [--no-flash] [--no-reboot] [--wipe-data]" >&2; exit 1 ;;
 	esac
 done
 IMG=out/android/boot-android.img
@@ -35,6 +40,14 @@ esac
 ph() { adb shell "$@"; }
 if [ $MODE = android ] && [ "$(ph id -u | tr -d '\r')" != 0 ]; then
 	echo "adbd is not root (only the test boot runs it as root; use TWRP)" >&2; exit 1
+fi
+
+if [ $WIPE = 1 ]; then
+	[ $MODE = twrp ] || { echo "--wipe-data only from TWRP" >&2; exit 1; }
+	ph "for i in 1 2 3 4 5; do mount | grep -q USERDATA || break; umount /sdcard; umount /data; sleep 1; done 2>/dev/null; true"
+	ph "mount | grep -q USERDATA" && { echo "USERDATA still mounted" >&2; exit 1; }
+	ph "dd if=/dev/zero of=/dev/block/by-name/USERDATA bs=1048576 count=64 && sync" 2>&1 | tail -1
+	echo "USERDATA erased: Android formats it at the next boot"
 fi
 
 TMP=$(mktemp -d)
@@ -102,6 +115,12 @@ ph "cd $M/mainline/vendor && rm -rf lib64 && tar -xf $PUSHTMP/mainline-gfx.tar &
 ph "${TB}ls -Z $M/mainline/vendor/lib64/hw/hwcomposer.drm.so" | grep -q vendor_file ||
 	{ echo "relabeling /metadata/mainline failed" >&2; exit 1; }
 fi
+# audio HAL (android/audio/build.sh), overlaid onto /vendor/lib/hw by mainline.rc
+AHAL=out/android/audio/audio.primary.mainline.so
+[ -f $AHAL ] || { echo "$AHAL missing (android/audio/build.sh)" >&2; exit 1; }
+ph "mkdir -p $M/mainline/vendor/lib/hw"
+adb push $AHAL $M/mainline/vendor/lib/hw/ >/dev/null
+ph "chmod 755 $M/mainline/vendor/lib $M/mainline/vendor/lib/hw; chmod 644 $M/mainline/vendor/lib/hw/*.so; { ${TB}chcon -R u:object_r:vendor_file:s0 $M/mainline/vendor/lib; true; }"
 # Wi-Fi: modules (android/build.sh), the modprobe helper, and the firmware copied on the
 # phone from the vendor partition (Samsung's files stay on the phone)
 MODS=out/android/modules
@@ -136,11 +155,16 @@ PYEOF
 	# mainline.rc); the raw emmc ones stay: "reboot recovery" needs /misc in the fstab
 	# (init writes the bootloader message there; mainline.rc gives it a RAM file)
 	ph "grep -v -E '^/dev/block/platform/11120000.ufs/.*[[:space:]](ext4|f2fs)[[:space:]]' $VEN/etc/fstab.samsungexynos8895 > $M/mainline/fstab.samsungexynos8895"
+	# /data on USERDATA without file encryption (no TEE keystore on mainline)
+	ph "echo '/dev/block/by-name/USERDATA /data ext4 noatime,nosuid,nodev,noauto_da_alloc,discard,data=ordered wait,check,formattable' >> $M/mainline/fstab.samsungexynos8895"
 	ph "cd $M/mainline/firmware/brcm &&
 	    cp $VEN/etc/wifi/bcmdhd_sta.bin_b0 brcmfmac4361-pcie.bin &&
 	    cp $VEN/etc/wifi/nvram.txt_r02j_b0 brcmfmac4361-pcie.txt &&
 	    cp $VEN/etc/wifi/bcmdhd_clm.blob brcmfmac4361-pcie.clm_blob &&
 	    cp $VEN/firmware/companion_fw_2l2_3h1.bin $M/mainline/firmware/ &&
+	    mkdir -p $M/mainline/firmware/abox &&
+	    for f in calliope_sram.bin calliope_dram.bin calliope_iva.bin; do ln -sf /vendor/firmware/\$f $M/mainline/firmware/\$f; done &&
+	    for f in SoundBoosterParam.bin dsm.bin dsm_tune.bin APBargeIn_AUDIO_SLSI.bin APBiBF_AUDIO_SLSI.bin AP_AUDIO_SLSI.bin; do ln -sf /vendor/firmware/\$f $M/mainline/firmware/abox/\$f; done &&
 	    chmod 644 $M/mainline/firmware/companion_fw_2l2_3h1.bin &&
 	    chmod 755 $M/mainline/modprobe.sh $M/mainline/postboot.sh && chmod 644 $M/mainline/modules/*.ko $M/mainline/vintf-empty.xml $M/mainline/vendor-manifest.xml $M/mainline/fstab.samsungexynos8895 $M/mainline/display_settings.xml * &&
 	    { ${TB}chcon -R u:object_r:metadata_file:s0 $M/mainline/modules $M/mainline/firmware $M/mainline/modprobe.sh $M/mainline/postboot.sh; ${TB}chcon u:object_r:vendor_configs_file:s0 $M/mainline/vintf-empty.xml $M/mainline/vendor-manifest.xml $M/mainline/fstab.samsungexynos8895; true; }"

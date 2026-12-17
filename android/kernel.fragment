@@ -150,3 +150,14 @@ CONFIG_UCLAMP_TASK_GROUP=y
 # system_server moves apps between the cpu/cpuset groups (else EACCES and background
 # apps keep competing with the foreground one)
 CONFIG_CGROUP_V1_SYS_NICE_ATTACH=y
+# Audio: ALSA/ASoC core built in. The ABOX driver loads its DSP firmware from
+# /vendor/firmware when it probes, so it stays a module, and with it the card and the
+# codec chain the card selects (cs_dsp, wm-adsp, madera, cs47l92): mainline.rc insmods
+# them after the mounts. MAX98506 is built in.
+CONFIG_SOUND=y
+CONFIG_SND=y
+CONFIG_SND_SOC=y
+CONFIG_SND_SOC_SAMSUNG=y
+CONFIG_SND_SOC_SAMSUNG_EXYNOS8895_ABOX=m
+CONFIG_SND_SOC_SAMSUNG_DREAM_CS47L93=m
+CONFIG_SND_SOC_MAX98506=y

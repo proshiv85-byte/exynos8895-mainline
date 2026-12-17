@@ -5,14 +5,15 @@ import /vendor/etc/init
 import /odm/etc/init
 import /product/etc/init
 
-# throwaway /data in RAM; the real USERDATA is never touched
-on late-fs
-    mount tmpfs tmpfs /data nosuid nodev noatime mode=0771,uid=1000,gid=1000
-    restorecon /data
+# /data: USERDATA, unencrypted ext4, from the fstab overlay below (install.sh)
 
 # mainline graphics (Mesa panfrost EGL, minigbm gralloc, drm_hwcomposer) from /metadata, over /vendor/lib64
 on early-init
     mount overlay overlay /vendor/lib64 ro lowerdir=/metadata/mainline/vendor/lib64:/vendor/lib64
+    # audio HAL for the mainline card (android/audio): Samsung's audio.primary.exynos8895
+    # needs the 4.4 ABOX driver's PCMs and controls. The HAL service is 32-bit.
+    mount overlay overlay /vendor/lib/hw ro lowerdir=/metadata/mainline/vendor/lib/hw:/vendor/lib/hw
+    setprop ro.hardware.audio.primary mainline
     # drm_hwcomposer: the exynos-drm card (simpledrm stays registered too)
     setprop vendor.hwc.drm.device /dev/dri/card0
     # shared memory through memfd (the kernel answers ashmem ioctls on memfds)
@@ -44,7 +45,7 @@ on property:debug.mainline.reboot=normal
 on property:debug.mainline.reboot=bootloader
     setprop sys.powerctl reboot,bootloader
 
-# ---- memory: /data lives in RAM; give the system compressed swap (none before)
+# ---- memory: give the system compressed swap (none before)
 on boot
     write /sys/block/zram0/comp_algorithm lz4
     write /sys/block/zram0/disksize 1536M
@@ -93,6 +94,18 @@ on boot
     insmod /metadata/mainline/modules/brcmfmac.ko
     insmod /metadata/mainline/modules/brcmfmac-wcc.ko
 
+# ---- audio: ABOX DSP + CS47L93 codec + MAX98506 amp (card "dream"); ABOX loads its
+# firmware (/metadata/mainline/firmware links into /vendor/firmware) when it probes.
+# Before "on boot": the audio HAL opens the card once, when it starts, and AudioFlinger
+# then had no output at all (AudioTrack -19, YouTube crashed on it)
+on post-fs
+    insmod /metadata/mainline/modules/cs_dsp.ko
+    insmod /metadata/mainline/modules/snd-soc-wm-adsp.ko
+    insmod /metadata/mainline/modules/snd-soc-madera.ko
+    insmod /metadata/mainline/modules/snd-soc-cs47l92.ko
+    insmod /metadata/mainline/modules/snd-soc-exynos8895-abox.ko
+    insmod /metadata/mainline/modules/snd-soc-dream-cs47l93.ko
+
 # ---- Wi-Fi without the vendor HAL: the 4.4 vendor's bcmdhd Wi-Fi HAL needs Broadcom's
 # private nl80211 vendor commands (brcmfmac: -EOPNOTSUPP, wifi_start_hal failed). With
 # IWifi not declared, the framework sets up wlan0 through wificond and wpa_supplicant
@@ -123,14 +136,14 @@ on early-init
     write /dev/block/platform/11120000.ufs/by-name/MISC ""
     chmod 0600 /dev/block/platform/11120000.ufs/by-name/MISC
 
-# ---- /data is new on every boot: the ROM ships Launcher3/SystemUI only verify-compiled,
-# so they ran in the JIT. postboot.sh AOT-compiles the always-visible apps and restarts
-# them (~20 s in the background; launcher jank 11.5% -> 7.3%, p99 57 -> 30 ms).
+# ---- the ROM ships Launcher3/SystemUI only verify-compiled, so they ran in the JIT.
+# postboot.sh AOT-compiles the always-visible apps and restarts them, once per ROM
+# build (~20 s in the background; launcher jank 11.5% -> 7.3%, p99 57 -> 30 ms).
 on property:sys.boot_completed=1
     exec_background u:r:su:s0 root root -- /system/bin/sh /metadata/mainline/postboot.sh
 
 # ---- render at 1080x2220 (see display_settings.xml): WindowManager's forced size lives in
-# /data/system, which is new on every boot
+# /data/system; set on every boot
 on post-fs-data
     copy /metadata/mainline/display_settings.xml /data/system/display_settings.xml
     chown system system /data/system/display_settings.xml

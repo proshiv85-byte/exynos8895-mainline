@@ -34,12 +34,15 @@ if [ ! -f "$B/.config" ] || [ -n "$(find android/kernel.fragment config/exynos88
 fi
 $M Image exynos/exynos8895-dream2lte.dtb modules
 # modules Android loads from /metadata (mainline.rc insmods them, the modprobe helper
-# serves the kernel's own request_module): Wi-Fi
+# serves the kernel's own request_module): Wi-Fi and audio
 rm -rf "$O/modules" && mkdir -p "$O/modules"
 for m in net/rfkill/rfkill.ko net/wireless/cfg80211.ko \
 	drivers/net/wireless/broadcom/brcm80211/brcmutil/brcmutil.ko \
 	drivers/net/wireless/broadcom/brcm80211/brcmfmac/brcmfmac.ko \
-	drivers/net/wireless/broadcom/brcm80211/brcmfmac/wcc/brcmfmac-wcc.ko; do
+	drivers/net/wireless/broadcom/brcm80211/brcmfmac/wcc/brcmfmac-wcc.ko \
+	drivers/firmware/cirrus/cs_dsp.ko sound/soc/codecs/snd-soc-wm-adsp.ko \
+	sound/soc/codecs/snd-soc-madera.ko sound/soc/codecs/snd-soc-cs47l92.ko \
+	sound/soc/samsung/snd-soc-exynos8895-abox.ko sound/soc/samsung/snd-soc-dream-cs47l93.ko; do
 	cp "$B/$m" "$O/modules/"
 	${CROSS}strip --strip-debug "$O/modules/$(basename "$m")"
 done
