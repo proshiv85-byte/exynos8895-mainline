@@ -1,0 +1,20 @@
+# Exynos 8895 phones on the mainline kernel
+firmware_directories /vendor/firmware/
+
+# graphics: display (card0) and GPU render node
+/dev/dri/*                0666   system     graphics
+/dev/dma_heap/system      0444   system     system
+
+# video codecs (MFC) and cameras
+/dev/video*               0660   media      camera
+/dev/v4l-subdev*          0660   media      camera
+/dev/media*               0660   media      camera
+
+# Bluetooth (hci_uart on UART1)
+/dev/ttySAC1              0660   bluetooth  bluetooth
+
+# sysfs nodes the framework writes
+/sys/class/backlight/panel brightness  0664  system  system
+/sys/class/devfreq/*       min_freq    0664  system  system
+
+/dev/rfkill               0660   bluetooth  bluetooth

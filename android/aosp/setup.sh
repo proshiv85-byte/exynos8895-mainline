@@ -1,0 +1,59 @@
+#!/bin/bash
+# Put the device tree and its prebuilts into an AOSP 17 tree:
+#
+#   android/aosp/setup.sh <aosp dir>
+#
+# Needs: android/aosp/build-kernel.sh (kernel + modules), android/gfx/build.sh
+# (Mesa), and the firmware in out/aosp-firmware (Samsung's, from the phone's
+# stock VENDOR partition; never committed).
+set -e
+cd "$(dirname "$0")/../.."
+TOP=$PWD
+AOSP=$(realpath "${1:?usage: android/aosp/setup.sh <aosp dir>}")
+DEV=$AOSP/device/samsung/exynos8895_mainline
+K=out/aosp-kernel
+for f in $K/kernel out/android-gfx/stage/lib64/libgallium_dri.so out/aosp-firmware/brcm/brcmfmac4361-pcie.bin; do
+	[ -f "$f" ] || { echo "missing $f" >&2; exit 1; }
+done
+
+# AOSP projects we change (drm_hwcomposer's HWC3 needs nothing: the HWC2
+# swapchain fixes in android/gfx/drm-hwcomposer.patch do not apply to it)
+for pp in android/aosp/patches/*.patch; do
+	proj=$(basename "$pp" .patch | sed 's|_|/|')
+	if git -C "$AOSP/$proj" apply --check "$TOP/$pp" 2>/dev/null; then
+		git -C "$AOSP/$proj" apply "$TOP/$pp" && echo "patched $proj"
+	elif git -C "$AOSP/$proj" apply --check -R "$TOP/$pp" 2>/dev/null; then
+		echo "$proj: already patched"
+	else
+		echo "$proj: $pp does not apply" >&2; exit 1
+	fi
+done
+
+mkdir -p "$DEV"
+rsync -a --delete --exclude=prebuilt android/aosp/device/samsung/exynos8895_mainline/ "$DEV/"
+P=$DEV/prebuilt
+rm -rf "$P" && mkdir -p "$P/modules" "$P/mesa/egl" "$P/firmware"
+cp $K/kernel "$P/kernel"
+cp -r out/aosp-firmware/. "$P/firmware/"
+# sensor hub daemon (android/aosp/get-shub.sh)
+[ -f out/aosp-shub/root/vendor/bin/lhd ] || { echo "out/aosp-shub missing (android/aosp/get-shub.sh)" >&2; exit 1; }
+mkdir -p "$P/shub" && cp -r out/aosp-shub/root "$P/shub/"
+cp out/android-gfx/stage/lib64/libgallium_dri.so "$P/mesa/"
+cp out/android-gfx/stage/lib64/egl/*.so "$P/mesa/egl/"
+
+# the modules in modules.load and everything they depend on
+need=$(cat "$DEV/modules.load")
+while :; do
+	more=$need
+	for m in $need; do
+		for d in $(modinfo -F depends "$K/modules/$m" | tr ',' ' '); do
+			f=$(ls "$K/modules" | grep -xE "$(echo "$d" | sed 's/[-_]/[-_]/g')\.ko")
+			[ -n "$f" ] && more="$more $f"
+		done
+	done
+	more=$(echo $more | tr ' ' '\n' | sort -u | tr '\n' ' ')
+	[ "$more" = "$(echo $need | tr ' ' '\n' | sort -u | tr '\n' ' ')" ] && break
+	need=$more
+done
+for m in $need; do cp "$K/modules/$m" "$P/modules/"; done
+echo "device tree in $DEV: kernel, $(ls "$P/modules" | wc -l) modules, $(find "$P/firmware" -type f | wc -l) firmware files, Mesa"

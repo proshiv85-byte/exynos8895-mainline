@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- no hardware keys: SystemUI only creates the navigation bar window (gesture
+         handle, edge-back detection) when this is true -->
+    <bool name="config_showNavigationBar">true</bool>
+    <!-- gesture navigation by default (0 three-button, 1 two-button, 2 gestural) -->
+    <integer name="config_navBarInteractionMode">2</integer>
+    <!-- headphone jack: the card's input device reports SW_HEADPHONE_INSERT -->
+    <bool name="config_useDevInputEventForAudioJack">true</bool>
+    <!-- light sensor (BCM4773 hub): simple lux -> backlight (0-255) curve -->
+    <bool name="config_automatic_brightness_available">true</bool>
+    <integer-array name="config_autoBrightnessLevels">
+        <item>2</item><item>10</item><item>30</item><item>100</item>
+        <item>300</item><item>1000</item><item>3000</item><item>10000</item>
+    </integer-array>
+    <integer-array name="config_autoBrightnessLcdBacklightValues">
+        <item>8</item><item>20</item><item>35</item><item>55</item><item>80</item>
+        <item>110</item><item>160</item><item>220</item><item>255</item>
+    </integer-array>
+</resources>

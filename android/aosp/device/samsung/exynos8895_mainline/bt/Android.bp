@@ -1,0 +1,7 @@
+// hci0's public address from EFS (bt/bt-addr.c)
+cc_binary {
+    name: "bt-addr",
+    vendor: true,
+    srcs: ["bt-addr.c"],
+    cflags: ["-Wall", "-Werror"],
+}

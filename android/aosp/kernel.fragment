@@ -1,0 +1,9 @@
+# The AOSP build for the mainline kernel (android/aosp): on top of
+# config/exynos8895.fragment and android/kernel.fragment. The command line
+# differs from the test boot's: the ROM's own init.rc and fstab, the real UFS
+# node, firmware from /vendor/firmware (Wi-Fi, audio, MFC, camera load it
+# when their modules probe, after /vendor is mounted).
+CONFIG_CMDLINE="console=tty0 loglevel=7 panic=10 pstore.compress=none clk_ignore_unused pd_ignore_unused printk.devkmsg=on androidboot.hardware=exynos8895 androidboot.selinux=permissive androidboot.boot_devices=soc@0/11120000.ufs androidboot.serialno=mainline0001 androidboot.vbmeta.device_state=unlocked androidboot.verifiedbootstate=orange firmware_class.path=/vendor/firmware log_buf_len=4M"
+# fs-verity: APK and APEX integrity (apexd, installd)
+CONFIG_FS_VERITY=y
+CONFIG_FS_VERITY_BUILTIN_SIGNATURES=y

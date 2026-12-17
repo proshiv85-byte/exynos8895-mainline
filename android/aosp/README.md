@@ -1,0 +1,101 @@
+# AOSP 17 on the mainline kernel
+
+> [!WARNING]
+> **Experimental.** A plain AOSP 17 build for the Exynos 8895 phones, running
+> on this repository's mainline kernel instead of Samsung's 4.4. Tested on the
+> S8+ only. userdebug, SELinux permissive. Flashing it replaces SYSTEM, VENDOR
+> and BOOT: keep TWRP and backups at hand.
+
+Unlike [`../README.md`](../README.md) (the stock dream2lte ROM booted on
+mainline, SYSTEM and VENDOR untouched), this is AOSP built from source with an
+own device tree, [`device/samsung/exynos8895_mainline`](device/samsung/exynos8895_mainline)
+(lunch target `aosp_exynos8895_mainline-cp2a-userdebug`):
+
+- the mainline kernel and its modules ([`build-kernel.sh`](build-kernel.sh),
+  [`kernel.fragment`](kernel.fragment)), in a boot image with the AOSP ramdisk
+  and Samsung's DTBH `dt.img`, as S-Boot wants it
+- graphics: Mesa panfrost (built by `android/gfx/build.sh`), minigbm gralloc
+  ([`patches/`](patches)), drm_hwcomposer (HWC3)
+- AOSP's default HALs where they fit the hardware: the AIDL audio HAL on the
+  mainline ALSA card, the Bluetooth HAL on `hci0`, Wi-Fi through nl80211 and
+  wpa_supplicant, plus own pieces: a sensors HAL on the sensor hub's IIO
+  devices ([`sensors`](device/samsung/exynos8895_mainline/sensors)), Samsung's
+  `lhd` in a chroot ([`shub`](device/samsung/exynos8895_mainline/shub)),
+  `bt-addr` ([`bt`](device/samsung/exynos8895_mainline/bt)), the codec routing
+  ([`audio`](device/samsung/exynos8895_mainline/audio))
+
+## Status
+
+| | State |
+|---|---|
+| Display, touch, GPU | works; every frame is GPU-composed (one plane for drm_hwcomposer) |
+| Wi-Fi | works |
+| Bluetooth | works: pairing, A2DP headphones |
+| Audio | loudspeaker works; headphones and mics untested; no call audio |
+| Sensors | works: auto-rotate, auto-brightness, proximity |
+| Charging, USB (adb) | works; Android's suspend drops the USB connection (no VBUS wakelock): `settings put global stay_on_while_plugged_in 7` |
+| Modem, camera, NFC, fingerprint | not yet |
+
+## Building
+
+The firmware and `lhd` come from Samsung's stock VENDOR partition, which the
+flashed `vendor.img` replaces: collect them first.
+
+1. `out/aosp-firmware/`: the files [`tools/twrp/update-binary`](../../tools/twrp/update-binary)
+   copies from VENDOR (Wi-Fi, Bluetooth, audio, video decoder, rear camera
+   companion), under the same names, plus `exynos8895_acpm_dvfs.fw`
+   ([`tools/get-firmware.sh`](../../tools/get-firmware.sh)).
+2. `android/aosp/get-shub.sh <rom vendor.img> <rom system.img> <samsung kernel source>`:
+   `lhd` and the libraries it runs on into `out/aosp-shub/root`, the hub patch
+   into `out/aosp-firmware`.
+3. `android/gfx/build.sh` (Mesa), `android/aosp/build-kernel.sh` (kernel, modules).
+4. `android/aosp/build.sh <aosp 17 tree> -j8`: copies the device tree and the
+   prebuilts into the AOSP tree (`setup.sh`, also applies `patches/`), builds,
+   and packs `boot-sboot.img`. Full parallelism ran out of memory with 30 GB of RAM.
+
+## Flashing (from TWRP)
+
+    OUT=<aosp>/out/target/product/exynos8895_mainline
+    adb push $OUT/system.img $OUT/vendor.img $OUT/boot-sboot.img /data/
+    adb shell 'P=/dev/block/platform/11120000.ufs/by-name
+               simg2img /data/system.img $P/SYSTEM &&
+               simg2img /data/vendor.img $P/VENDOR &&
+               dd if=/data/boot-sboot.img of=$P/BOOT bs=1M &&
+               rm /data/*.img'
+
+`/data` is USERDATA, unencrypted ext4. Coming from another system, format it
+first (TWRP: Wipe, Format Data).
+
+## Notes
+
+Things that are not obvious from the device tree:
+
+- **Codec2:** `media.c2.hal.selection=aidl`. The default (HIDL) leaves
+  media.swcodec with a dummy store: no decoders, so no app plays sound.
+- **Audio HAL:** the AIDL HAL creates its modules only from
+  `audio_policy_configuration.xml`, and its VINTF declares `default`,
+  `r_submix` and `bluetooth`: all three must be in the XML, or audioserver
+  waits forever and system_server hangs. The ABOX PCMs take only 2 periods
+  (`ro.hardware.audio.tinyalsa.period_count=2`).
+- **Bluetooth:** `hci0` stays unconfigured until it gets a public address
+  (`bt-addr`, from `/efs/bluetooth/bt_addr`); each profile must be enabled
+  with a `bluetooth.profile.*.enabled` property (by default only GATT and
+  hearing aids).
+- **Modules:** `/vendor/lib/modules` is loaded from `init.exynos8895.rc`
+  (`modprobe --all=.../modules.load`); nothing else loads it.
+- **Wi-Fi:** AOSP 17 has no wificond and no vendor Wi-Fi HAL is needed;
+  wpa_supplicant needs its template config in `/vendor/etc/wifi`.
+- **Heap:** without a dalvik heap profile ART runs with 16 MB and apps crash
+  in a loop (`phone-xhdpi-4096-dalvik-heap.mk`).
+- **Reboot:** Android's reboot reasons ("shell", "userrequested") match no
+  reboot mode; the kernel treats them as a normal reboot (otherwise the
+  previous boot's mode, often recovery, stays set).
+
+## Open
+
+- headphones, mics, call audio
+- hardware composition (DECON windows as DRM planes), present timing (frames
+  reach the panel a refresh late)
+- a VBUS wakelock, so USB survives Android's suspend
+- one kernel panic under load (instruction abort on a big core)
+- modem, cameras

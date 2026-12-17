@@ -1,0 +1,4 @@
+<!-- Exynos 8895 phones on the mainline kernel. The AIDL HALs bring their own
+     VINTF fragments; nothing hardware-specific is declared here. -->
+<manifest version="8.0" type="device" target-level="202504">
+</manifest>

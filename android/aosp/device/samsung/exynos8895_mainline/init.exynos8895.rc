@@ -1,0 +1,84 @@
+# Exynos 8895 phones on the mainline kernel
+import /vendor/etc/init/hw/init.exynos8895.usb.rc
+
+on early-init
+    # shared memory through memfd (the kernel answers the ashmem ioctls on memfds)
+    setprop sys.use_memfd true
+
+on init
+    # foreground app: a uclamp floor (Samsung's 4.4 boosted it through schedtune)
+    write /dev/cpuctl/top-app/cpu.uclamp.min 30
+
+on fs
+    mount_all /vendor/etc/fstab.exynos8895 --early
+    swapon_all /vendor/etc/fstab.exynos8895
+
+on late-fs
+    mount_all /vendor/etc/fstab.exynos8895 --late
+
+on post-fs-data
+    # WindowManager's forced size (1080x2220)
+    copy /vendor/etc/display_settings.xml /data/system/display_settings.xml
+    chown system system /data/system/display_settings.xml
+    chmod 0600 /data/system/display_settings.xml
+    restorecon /data/system/display_settings.xml
+    mkdir /data/vendor/wifi 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa/sockets 0770 wifi wifi
+
+on boot
+    # GPU floor 455 MHz: simple_ondemand ramps up too late for SurfaceFlinger's
+    # GPU composition at the start of animations (see android/STATUS.md)
+    write /sys/class/devfreq/13900000.gpu/min_freq 455000000
+    # backlight: the lights/brightness path writes it as system
+    chown system system /sys/class/backlight/panel/brightness
+    chmod 0664 /sys/class/backlight/panel/brightness
+
+# reboot to TWRP without root: adb shell setprop debug.mainline.reboot recovery
+on property:debug.mainline.reboot=recovery
+    setprop sys.powerctl reboot,recovery
+
+service wpa_supplicant /vendor/bin/hw/wpa_supplicant \
+        -O/data/vendor/wifi/wpa/sockets -dd \
+        -g@android:wpa_wlan0
+    interface aidl android.hardware.wifi.supplicant.ISupplicant/default
+    socket wpa_wlan0 dgram 660 wifi wifi
+    class main
+    user wifi
+    group wifi inet net_raw net_admin
+    capabilities NET_RAW NET_ADMIN
+    disabled
+    oneshot
+
+# ---- sensor hub (BCM4773): Samsung's lhd in a chroot, see shub/shub.sh
+on post-fs-data
+    mkdir /data/vendor/shub 0700 root root
+
+service vendor.shub /vendor/bin/shub.sh
+    class main
+    user root
+    group root
+    seclabel u:r:su:s0
+
+# ---- audio: codec routes once the card is up (audio/audio-route.sh)
+service vendor.audio-route /vendor/bin/audio-route.sh
+    class main
+    user root
+    group root audio
+    seclabel u:r:su:s0
+    oneshot
+
+# ---- vendor kernel modules (BOARD_VENDOR_KERNEL_MODULES): first-stage init only
+# loads from the ramdisk, so nothing loads /vendor/lib/modules on its own
+on early-boot
+    exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe --all=/vendor/lib/modules/modules.load
+    start vendor.bt-addr
+
+# ---- Bluetooth: hci0 stays "unconfigured" (invisible to the HAL) until it has
+# its public address (bt/bt-addr.c)
+service vendor.bt-addr /vendor/bin/bt-addr
+    user root
+    group root
+    seclabel u:r:su:s0
+    disabled
+    oneshot

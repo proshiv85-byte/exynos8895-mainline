@@ -1,0 +1,12 @@
+# Exynos 8895 phones on the mainline kernel (UFS: androidboot.boot_devices=soc@0/11120000.ufs)
+# <src>                         <mnt_point>  <type> <mnt_flags>                                       <fs_mgr_flags>
+/dev/block/by-name/SYSTEM       /system      ext4   ro,errors=panic,noload                            wait,first_stage_mount
+/dev/block/by-name/VENDOR       /vendor      ext4   ro,errors=panic,noload                            wait,first_stage_mount
+/dev/block/by-name/HIDDEN       /metadata    ext4   noatime,nosuid,nodev,discard                      wait,check,formattable,first_stage_mount
+/dev/block/by-name/EFS          /efs         ext4   ro,noload,noatime,nosuid,nodev                    wait
+# /data unencrypted for now (FBE needs KeyMint storage that works across boots)
+/dev/block/by-name/USERDATA     /data        ext4   noatime,nosuid,nodev,noauto_da_alloc,discard      wait,check,formattable,latemount
+/dev/block/by-name/MISC         /misc        emmc   defaults                                          defaults
+/devices/platform/soc@0/11500000.mmc/mmc_host*      auto  auto  defaults  voldmanaged=sdcard1:auto
+/devices/platform/soc@0/10c00000.usb/*              auto  auto  defaults  voldmanaged=usb:auto
+/dev/block/zram0                none         swap   defaults                                          zramsize=50%,max_comp_streams=8
