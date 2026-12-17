@@ -1,0 +1,44 @@
+From f2b61e2863dee22d599385f16332fdbf0f059f60 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Thu, 17 Dec 2026 23:22:48 +0200
+Subject: [PATCH 131/132] media: i2c: ak7375: system sleep through runtime PM
+
+The system sleep ops called the runtime PM callbacks directly, also for
+a VCM that runtime PM had left off. On the Galaxy S8+ the AK7371 and
+AK7372 only answer while their camera module is powered; going through
+runtime PM powers the suppliers first, and leaves an unused VCM off
+across a system sleep. Use pm_runtime_force_suspend/resume, and disable
+the supplies again when resume fails to wake the chip.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/media/i2c/ak7375.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/i2c/ak7375.c b/drivers/media/i2c/ak7375.c
+index cfa8ff9c0..d03bbb886 100644
+--- a/drivers/media/i2c/ak7375.c
++++ b/drivers/media/i2c/ak7375.c
+@@ -343,6 +343,8 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
+ 			       cdef->mode_active, 1);
+ 	if (ret) {
+ 		dev_err(dev, "%s I2C failure: %d\n", __func__, ret);
++		regulator_bulk_disable(ARRAY_SIZE(ak7375_supply_names),
++				       ak7375_dev->supplies);
+ 		return ret;
+ 	}
+ 
+@@ -372,7 +374,12 @@ static const struct of_device_id ak7375_of_table[] = {
+ MODULE_DEVICE_TABLE(of, ak7375_of_table);
+ 
+ static const struct dev_pm_ops ak7375_pm_ops = {
+-	SET_SYSTEM_SLEEP_PM_OPS(ak7375_vcm_suspend, ak7375_vcm_resume)
++	/*
++	 * Through runtime PM, which powers the suppliers first (the AK7371
++	 * only answers while its camera module is powered), and leaves an
++	 * unused VCM off across system sleep.
++	 */
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	SET_RUNTIME_PM_OPS(ak7375_vcm_suspend, ak7375_vcm_resume, NULL)
+ };
+ 

@@ -1,7 +1,7 @@
 From fc6ea141f460cf54e323c8c34b03b209d4895f48 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Thu, 12 Nov 2026 14:12:21 +0000
-Subject: [PATCH 110/127] ASoC: samsung: exynos8895-abox: only advertise S16_LE
+Subject: [PATCH 110/132] ASoC: samsung: exynos8895-abox: only advertise S16_LE
 
 With S32_LE the SPUS mixer and both UAIFs run 32-bit frames; on the Galaxy
 S8 the loudspeaker then emits loud noise even for a silent stream (seen

@@ -1,0 +1,54 @@
+From 262d89a450ba38a2880ec67041852fd8c21be905 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Thu, 17 Dec 2026 23:22:48 +0200
+Subject: [PATCH 132/132] media: s5k2l2, s5k3h1, s5c73c3: power off across
+ system sleep
+
+These drivers had only runtime PM ops, so a sensor or the companion
+streaming or held powered when the system went to sleep stayed powered
+and was not brought back up on resume. Add pm_runtime_force_suspend and
+pm_runtime_force_resume as their system sleep ops.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/media/i2c/s5k2l2.c  | 1 +
+ drivers/media/i2c/s5k3h1.c  | 1 +
+ drivers/media/spi/s5c73c3.c | 1 +
+ 3 files changed, 3 insertions(+)
+
+diff --git a/drivers/media/i2c/s5k2l2.c b/drivers/media/i2c/s5k2l2.c
+index b084dc6e9..9c0b0817f 100644
+--- a/drivers/media/i2c/s5k2l2.c
++++ b/drivers/media/i2c/s5k2l2.c
+@@ -2970,6 +2970,7 @@ static void s5k2l2_remove(struct i2c_client *client)
+ }
+ 
+ static const struct dev_pm_ops s5k2l2_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	SET_RUNTIME_PM_OPS(s5k2l2_power_off, s5k2l2_power_on, NULL)
+ };
+ 
+diff --git a/drivers/media/i2c/s5k3h1.c b/drivers/media/i2c/s5k3h1.c
+index 9d1a92b33..89ebc93c1 100644
+--- a/drivers/media/i2c/s5k3h1.c
++++ b/drivers/media/i2c/s5k3h1.c
+@@ -929,6 +929,7 @@ static void s5k3h1_remove(struct i2c_client *client)
+ }
+ 
+ static const struct dev_pm_ops s5k3h1_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	SET_RUNTIME_PM_OPS(s5k3h1_power_off, s5k3h1_power_on, NULL)
+ };
+ 
+diff --git a/drivers/media/spi/s5c73c3.c b/drivers/media/spi/s5c73c3.c
+index b93a5b5ee..45d89ae8a 100644
+--- a/drivers/media/spi/s5c73c3.c
++++ b/drivers/media/spi/s5c73c3.c
+@@ -663,6 +663,7 @@ static void c73c3_remove(struct spi_device *spi)
+ }
+ 
+ static const struct dev_pm_ops c73c3_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	SET_RUNTIME_PM_OPS(c73c3_power_off, c73c3_power_on, NULL)
+ };
+ 

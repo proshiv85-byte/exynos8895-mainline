@@ -1,0 +1,84 @@
+From cd9a49fe869fa438b547e15578bdca620e7afe80 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Thu, 17 Dec 2026 23:22:48 +0200
+Subject: [PATCH 128/132] Input: stmfts - read only the pending events on FTS8
+
+The interrupt handler reads the whole event FIFO, 32 events of 8 bytes,
+on every interrupt. On the Galaxy S8+ (FTS8) that read alone took about
+24 ms with the bus at 100 kHz: the controller samples at about 120 Hz,
+but its reports reached the input layer every 24 ms, three at a time,
+and dragging and scrolling stuttered.
+
+FTS8 reports how many events wait in the FIFO (register 0xb6 0x00 0x23,
+the count of 16-bit words in its second byte, as Samsung's driver reads
+it). Read that first, then only the events it gives, and leave the rest
+of the buffer zeroed, so stmfts_parse_events() stops after them.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/input/touchscreen/stmfts.c | 45 ++++++++++++++++++++++++++++++
+ 1 file changed, 45 insertions(+)
+
+diff --git a/drivers/input/touchscreen/stmfts.c b/drivers/input/touchscreen/stmfts.c
+index 5efa6ad21..f88925ff5 100644
+--- a/drivers/input/touchscreen/stmfts.c
++++ b/drivers/input/touchscreen/stmfts.c
+@@ -147,6 +147,40 @@ static enum led_brightness stmfts_brightness_get(struct led_classdev *led_cdev)
+  * We can't simply use i2c_smbus_read_i2c_block_data because we
+  * need to read 256 bytes, which exceeds the 255-byte SMBus block limit.
+  */
++/*
++ * FTS8: the number of events in the FIFO, so that only those are read. Reading
++ * the whole FIFO (256 bytes) takes most of a 100 kHz bus's time, and the
++ * controller's samples then arrive in bursts.
++ */
++static int stmfts8_event_count(struct stmfts_data *sdata)
++{
++	u8 cmd[3] = { 0xb6, 0x00, 0x23 };
++	u8 cnt[2];
++	struct i2c_msg msgs[2] = {
++		{
++			.addr	= sdata->client->addr,
++			.len	= sizeof(cmd),
++			.buf	= cmd,
++		},
++		{
++			.addr	= sdata->client->addr,
++			.flags	= I2C_M_RD,
++			.len	= sizeof(cnt),
++			.buf	= cnt,
++		},
++	};
++	int ret;
++
++	ret = i2c_transfer(sdata->client->adapter, msgs, ARRAY_SIZE(msgs));
++	if (ret < 0)
++		return ret;
++	if (ret != ARRAY_SIZE(msgs))
++		return -EIO;
++
++	/* the second byte counts 16-bit words */
++	return min(cnt[1] / 2, STMFTS_STACK_DEPTH);
++}
++
+ static int stmfts_read_events(struct stmfts_data *sdata)
+ {
+ 	u8 cmd = STMFTS_READ_ALL_EVENT;
+@@ -165,6 +199,17 @@ static int stmfts_read_events(struct stmfts_data *sdata)
+ 	};
+ 	int ret;
+ 
++	if (sdata->fts8) {
++		ret = stmfts8_event_count(sdata);
++		if (ret < 0)
++			return ret;
++		/* stmfts_parse_events() stops at the first empty slot */
++		memset(sdata->data, 0, STMFTS_DATA_MAX_SIZE);
++		if (!ret)
++			return 0;
++		msgs[1].len = ret * STMFTS_EVENT_SIZE;
++	}
++
+ 	ret = i2c_transfer(sdata->client->adapter, msgs, ARRAY_SIZE(msgs));
+ 	if (ret < 0)
+ 		return ret;

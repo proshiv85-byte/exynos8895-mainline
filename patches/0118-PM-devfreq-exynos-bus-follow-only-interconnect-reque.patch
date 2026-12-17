@@ -1,7 +1,7 @@
 From 50a686397fd5291ec4bd24d80e2916cd6f390651 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Tue, 15 Dec 2026 12:36:22 +0000
-Subject: [PATCH 118/127] PM / devfreq: exynos-bus: follow only interconnect
+Subject: [PATCH 118/132] PM / devfreq: exynos-bus: follow only interconnect
  requests without a load monitor
 
 A parent bus without devfreq-events but with #interconnect-cells now uses the

@@ -1,7 +1,7 @@
 From d6985fdb452bec50ff164376070a0370f9e49f0b Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Wed, 9 Dec 2026 16:32:43 +0000
-Subject: [PATCH 124/127] wifi: brcmfmac: pcie: stay associated in suspend with
+Subject: [PATCH 124/132] wifi: brcmfmac: pcie: stay associated in suspend with
  an out-of-band host wake line
 
 PCIe firmware without wowl support (the "wowl" iovar) can still keep

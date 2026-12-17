@@ -1,7 +1,7 @@
 From 5d1f930e4bbe83678c349ff0cd6e5893653edbb4 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Tue, 15 Dec 2026 12:36:21 +0000
-Subject: [PATCH 115/127] interconnect: exynos: add the PM QoS request before
+Subject: [PATCH 115/132] interconnect: exynos: add the PM QoS request before
  the node
 
 icc_node_add() calls the provider's .set() with the initial bandwidth,

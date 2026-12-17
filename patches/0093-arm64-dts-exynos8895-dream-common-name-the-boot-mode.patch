@@ -1,7 +1,7 @@
 From b6125ecd8918598aa59c1ab1c3ebd9b299f508cb Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Sun, 13 Dec 2026 17:02:41 +0200
-Subject: [PATCH 093/127] arm64: dts: exynos8895-dream-common: name the boot
+Subject: [PATCH 093/132] arm64: dts: exynos8895-dream-common: name the boot
  mode property samsung,sboot-mode
 
 The boot shim writes S-Boot's boot mode ("charger" and so on) into this

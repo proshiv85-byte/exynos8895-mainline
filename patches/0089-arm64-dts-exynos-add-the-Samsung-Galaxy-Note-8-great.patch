@@ -1,7 +1,7 @@
 From 272f6ef53eefec4ec94b1578a8212b35c838e529 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Sun, 13 Dec 2026 16:21:34 +0200
-Subject: [PATCH 089/127] arm64: dts: exynos: add the Samsung Galaxy Note 8
+Subject: [PATCH 089/132] arm64: dts: exynos: add the Samsung Galaxy Note 8
  (greatlte)
 
 The Note 8 is an S8+ with 6 GB of RAM, an S Pen and a dual rear camera.

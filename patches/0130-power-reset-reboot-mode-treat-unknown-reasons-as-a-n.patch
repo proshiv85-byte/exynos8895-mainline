@@ -1,0 +1,42 @@
+From 9bed4ce96b242855437097afea63d5c3434a682b Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Thu, 17 Dec 2026 23:22:48 +0200
+Subject: [PATCH 130/132] power: reset: reboot-mode: treat unknown reasons as a
+ normal reboot
+
+Android passes reboot reasons that name no reboot mode ("shell",
+"userrequested", ...) when it reboots back into the system. No magic
+was written for them, so the bootloader found the magic an earlier
+boot had left behind: on the Galaxy S8+ the recovery request of a
+previous reboot, and every reboot from Android went to recovery.
+
+Fall back to the "normal" mode, when the device tree has one, for a
+reason that matches no mode.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/power/reset/reboot-mode.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/drivers/power/reset/reboot-mode.c b/drivers/power/reset/reboot-mode.c
+index f58861f27..fa2ef8e5d 100644
+--- a/drivers/power/reset/reboot-mode.c
++++ b/drivers/power/reset/reboot-mode.c
+@@ -103,6 +103,17 @@ static unsigned int get_reboot_mode_magic(struct reboot_mode_driver *reboot,
+ 		if (!strcmp(info->mode, cmd_))
+ 			return info->magic;
+ 
++	/*
++	 * Android passes reasons that name no mode ("shell", "userrequested",
++	 * ...) for a reboot back to the system: treat them as normal, or the
++	 * magic of the previous boot stays behind.
++	 */
++	if (cmd != normal) {
++		list_for_each_entry(info, &reboot->head, list)
++			if (!strcmp(info->mode, normal))
++				return info->magic;
++	}
++
+ 	return 0;
+ }
+ 
