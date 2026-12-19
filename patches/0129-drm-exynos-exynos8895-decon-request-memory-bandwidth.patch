@@ -1,0 +1,110 @@
+From f7eb7d57953b34ffcfb5182fd65f59638a291083 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 15:11:52 +0000
+Subject: [PATCH 129/131] drm/exynos: exynos8895-decon: request memory
+ bandwidth
+
+The display controller made no request of its own: with the CPUs idle, only
+the request of the GPU's lowest OPP kept the memory above 208 MHz while the
+panel scans out 1440x2960 at 60 Hz. Ask for the 421 MHz level from probe (the
+bootloader's framebuffer is on screen) and whenever the CRTC is enabled, and
+drop the request when it is off.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi    |  1 +
+ drivers/gpu/drm/exynos/exynos8895_drm_decon.c | 30 +++++++++++++++++--
+ 2 files changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index dcfa79a3c..cb81c82c2 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -2024,6 +2024,7 @@ decon: display-controller@12860000 {
+ 			interrupts = <GIC_SPI 142 IRQ_TYPE_LEVEL_HIGH>,
+ 				     <GIC_SPI 143 IRQ_TYPE_LEVEL_HIGH>,
+ 				     <GIC_SPI 144 IRQ_TYPE_LEVEL_HIGH>;
++			interconnects = <&bus_int &bus_mif>;
+ 			status = "disabled";
+ 		};
+ 
+diff --git a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+index cc4240f89..c85774239 100644
+--- a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
++++ b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+@@ -22,6 +22,7 @@
+ #include <linux/component.h>
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
++#include <linux/interconnect.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+@@ -95,6 +96,13 @@
+ #define DECON_IRQS			3
+ #define DECON_GAMMA_SIZE		256
+ 
++/*
++ * Memory bandwidth to ask for while the display is on. Scanning out 1440x2960
++ * at 60 Hz takes 1 GB/s, but the line buffers need it on time, so this is the
++ * 421 MHz memory level (16 bytes per cycle), the lowest one seen to work.
++ */
++#define DECON_PEAK_BW		kBps_to_icc(421000 * 16)
++
+ struct decon8895_context {
+ 	struct device *dev;
+ 	struct drm_device *drm;
+@@ -108,6 +116,7 @@ struct decon8895_context {
+ 	struct drm_encoder encoder;
+ 	struct drm_connector connector;
+ 	int irqs[DECON_IRQS];
++	struct icc_path *icc;
+ 	struct backlight_device *bl;
+ 	/* serialises panel commands and panel_on */
+ 	struct mutex panel_lock;
+@@ -281,12 +290,19 @@ static const struct backlight_ops decon8895_bl_ops = {
+ 
+ static void decon8895_atomic_enable(struct exynos_drm_crtc *crtc)
+ {
+-	decon8895_panel_on(crtc->ctx);
++	struct decon8895_context *ctx = crtc->ctx;
++
++	if (icc_set_bw(ctx->icc, 0, DECON_PEAK_BW))
++		dev_warn(ctx->dev, "failed to request memory bandwidth\n");
++	decon8895_panel_on(ctx);
+ }
+ 
+ static void decon8895_atomic_disable(struct exynos_drm_crtc *crtc)
+ {
+-	decon8895_panel_off(crtc->ctx);
++	struct decon8895_context *ctx = crtc->ctx;
++
++	decon8895_panel_off(ctx);
++	icc_set_bw(ctx->icc, 0, 0);
+ }
+ 
+ static int decon8895_atomic_check(struct exynos_drm_crtc *crtc,
+@@ -532,6 +548,11 @@ static int decon8895_probe(struct platform_device *pdev)
+ 	if (IS_ERR(ctx->dsim))
+ 		return PTR_ERR(ctx->dsim);
+ 
++	ctx->icc = devm_of_icc_get(dev, NULL);
++	if (IS_ERR(ctx->icc))
++		return dev_err_probe(dev, PTR_ERR(ctx->icc),
++				     "failed to get the memory interconnect\n");
++
+ 	if (!(readl(ctx->regs + DECON_DATA_PATH_CONTROL_0) & WIN_EN_F(DECON_WIN)))
+ 		return dev_err_probe(dev, -ENODEV,
+ 				     "display not set up by the bootloader\n");
+@@ -563,6 +584,11 @@ static int decon8895_probe(struct platform_device *pdev)
+ 			return ret;
+ 	}
+ 
++	/* the bootloader's framebuffer is being scanned out */
++	ret = icc_set_bw(ctx->icc, 0, DECON_PEAK_BW);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request memory bandwidth\n");
++
+ 	/* the bootloader leaves the panel on */
+ 	ret = devm_mutex_init(dev, &ctx->panel_lock);
+ 	if (ret)
