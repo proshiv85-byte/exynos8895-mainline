@@ -1,0 +1,31 @@
+From cf7672c3fc50f0793feb0796b3f91472469d4545 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Mon, 21 Dec 2026 15:27:21 +0200
+Subject: [PATCH 135/135] drm/exynos: exynos8895-decon: don't fail probe on the
+ bandwidth request
+
+The display still works without the memory bandwidth request, as it did
+before the request existed: warn and carry on, as atomic_enable already
+does, instead of losing the display.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/gpu/drm/exynos/exynos8895_drm_decon.c | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+index c85774239..99384a04c 100644
+--- a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
++++ b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+@@ -585,9 +585,8 @@ static int decon8895_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	/* the bootloader's framebuffer is being scanned out */
+-	ret = icc_set_bw(ctx->icc, 0, DECON_PEAK_BW);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to request memory bandwidth\n");
++	if (icc_set_bw(ctx->icc, 0, DECON_PEAK_BW))
++		dev_warn(dev, "failed to request memory bandwidth\n");
+ 
+ 	/* the bootloader leaves the panel on */
+ 	ret = devm_mutex_init(dev, &ctx->panel_lock);

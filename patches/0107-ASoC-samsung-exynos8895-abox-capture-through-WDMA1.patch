@@ -1,7 +1,7 @@
 From 226b80fe6db6f1f1fcfa63cf25cdaaf58b6bee0c Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Mon, 14 Dec 2026 18:32:02 +0200
-Subject: [PATCH 107/132] ASoC: samsung: exynos8895-abox: capture through WDMA1
+Subject: [PATCH 107/135] ASoC: samsung: exynos8895-abox: capture through WDMA1
 
 Record from UAIF0's mic side: UAIF0 -> NSRC0 -> SIFM0 -> WDMA1, without
 the SPUM ASRC; like playback, the stream runs at the 48 kHz of the UAIF.

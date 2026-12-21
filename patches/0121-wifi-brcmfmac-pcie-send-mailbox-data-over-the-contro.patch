@@ -1,7 +1,7 @@
 From 769bf08715bd8948baf3c38243abd67385adebf7 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Wed, 9 Dec 2026 11:01:25 +0000
-Subject: [PATCH 121/132] wifi: brcmfmac: pcie: send mailbox data over the
+Subject: [PATCH 121/135] wifi: brcmfmac: pcie: send mailbox data over the
  control ring on shared rev 6+
 
 PCIe firmware with shared version 6 or later expects host-to-device

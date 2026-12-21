@@ -1,7 +1,7 @@
 From 5b951031b21a8ace3dc732cb69a28126f94b89bf Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Thu, 10 Dec 2026 22:36:14 +0200
-Subject: [PATCH 081/132] cgroup: v1: optionally let CAP_SYS_NICE move tasks
+Subject: [PATCH 081/135] cgroup: v1: optionally let CAP_SYS_NICE move tasks
  between sched groups
 
 Android's system_server moves every app between the foreground and

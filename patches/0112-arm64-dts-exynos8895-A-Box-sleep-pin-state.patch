@@ -1,7 +1,7 @@
 From 577144dc38f2a467d7988e30193d58340d8d60a5 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Mon, 14 Dec 2026 21:02:07 +0200
-Subject: [PATCH 112/132] arm64: dts: exynos8895: A-Box sleep pin state
+Subject: [PATCH 112/135] arm64: dts: exynos8895: A-Box sleep pin state
 
 Give the A-Box a "sleep" pin state for when its domain powers off: the
 vendor idle state of the codec and speaker amplifier buses (input,

@@ -1,7 +1,7 @@
 From f2b61e2863dee22d599385f16332fdbf0f059f60 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Thu, 17 Dec 2026 23:22:48 +0200
-Subject: [PATCH 131/132] media: i2c: ak7375: system sleep through runtime PM
+Subject: [PATCH 131/135] media: i2c: ak7375: system sleep through runtime PM
 
 The system sleep ops called the runtime PM callbacks directly, also for
 a VCM that runtime PM had left off. On the Galaxy S8+ the AK7371 and

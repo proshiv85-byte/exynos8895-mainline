@@ -1,7 +1,7 @@
 From 3cb7756669445ef15d3abf87d16859e750642b85 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Wed, 9 Dec 2026 11:12:17 +0000
-Subject: [PATCH 122/132] wifi: brcmfmac: pcie: hot resume after D3cold when
+Subject: [PATCH 122/135] wifi: brcmfmac: pcie: hot resume after D3cold when
  the firmware kept running
 
 brcmf_pcie_pm_leave_D3() takes a non-zero interrupt mask as the sign

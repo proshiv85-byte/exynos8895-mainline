@@ -1,7 +1,7 @@
 From a0e6310fe796f2f68c31c8dea2815cc3bfae3f1b Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Sun, 13 Dec 2026 16:50:18 +0200
-Subject: [PATCH 091/132] arm64: dts: exynos8895-dream-common: add the rear
+Subject: [PATCH 091/135] arm64: dts: exynos8895-dream-common: add the rear
  flash LED
 
 The rear flash of the Galaxy S8, S8+ and Note 8 hangs off the S2MPB02
