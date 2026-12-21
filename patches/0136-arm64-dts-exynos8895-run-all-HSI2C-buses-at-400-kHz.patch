@@ -1,0 +1,346 @@
+From 2ef47a1a9790897728def9dc568de1db3ecd6604 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Mon, 21 Dec 2026 15:38:06 +0200
+Subject: [PATCH 136/136] arm64: dts: exynos8895: run all HSI2C buses at 400
+ kHz
+
+Without clock-frequency the HSI2C buses run at 100 kHz. Samsung's I2C
+driver defaults every bus to 400 kHz and its device trees set no slower
+speed, so all devices on these boards ran at 400 kHz before. Set it on
+every HSI2C controller of the SoC; the boards no longer need to set it
+per bus. Newly at 400 kHz: the MAX77865 charger and MAX17050 fuel gauge
+(hsi2c_32) and the MAX98506 speaker amplifier (hsi2c_11).
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../dts/exynos/exynos8895-dream-common.dtsi   | 14 --------
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi    | 32 +++++++++++++++++++
+ 2 files changed, 32 insertions(+), 14 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+index 33d6580b4..d886c20d4 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+@@ -382,8 +382,6 @@ &mmc {
+ };
+ 
+ &hsi2c_23 {
+-	/* the touchscreens read their events over this bus on every interrupt */
+-	clock-frequency = <400000>;
+ 	status = "okay";
+ 
+ 	/* touchscreen per board */
+@@ -467,8 +465,6 @@ &csis0_in {
+ };
+ 
+ &hsi2c_1 {
+-	clock-frequency = <400000>;
+-
+ 	status = "okay";
+ 
+ 	rear_camera: camera@2d {
+@@ -504,8 +500,6 @@ rear_cam_out: endpoint {
+ 
+ /* AF actuator (0x0c) and OIS (0x24) of the rear camera */
+ &hsi2c_2 {
+-	clock-frequency = <400000>;
+-
+ 	status = "okay";
+ 
+ 	rear_vcm: lens@c {
+@@ -600,8 +594,6 @@ &usi10 {
+ };
+ 
+ &hsi2c_25 {
+-	clock-frequency = <400000>;
+-
+ 	status = "okay";
+ 
+ 	pmic@59 {
+@@ -743,8 +735,6 @@ &usi11 {
+ };
+ 
+ &hsi2c_27 {
+-	clock-frequency = <400000>;
+-
+ 	status = "okay";
+ 
+ 	camera@35 {
+@@ -776,8 +766,6 @@ front_cam_out: endpoint {
+ };
+ 
+ &hsi2c_28 {
+-	clock-frequency = <400000>;
+-
+ 	status = "okay";
+ 
+ 	front_vcm: lens@c {
+@@ -1095,8 +1083,6 @@ &usi12 {
+ };
+ 
+ &hsi2c_30 {
+-	clock-frequency = <400000>;
+-
+ 	status = "okay";
+ 
+ 	typec@33 {
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index 6ecbf06a4..55c44b8ac 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -688,6 +688,7 @@ hsi2c_5: i2c@0 {
+ 				reg = <0x0 0x1000>;
+ 				clocks = <&cmu_peric0 CLK_GOUT_PERIC0_USI00_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 364 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c5_bus>;
+ 				pinctrl-names = "default";
+@@ -733,6 +734,7 @@ hsi2c_6: i2c@10000 {
+ 				reg = <0x10000 0x1000>;
+ 				clocks = <&cmu_peric0 CLK_GOUT_PERIC0_USI00_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 365 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c6_bus>;
+ 				pinctrl-names = "default";
+@@ -761,6 +763,7 @@ hsi2c_7: i2c@0 {
+ 				reg = <0x0 0x1000>;
+ 				clocks = <&cmu_peric0 CLK_GOUT_PERIC0_USI01_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 368 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c5_bus>;
+ 				pinctrl-names = "default";
+@@ -806,6 +809,7 @@ hsi2c_8: i2c@10000 {
+ 				reg = <0x10000 0x1000>;
+ 				clocks = <&cmu_peric0 CLK_GOUT_PERIC0_USI01_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 369 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c8_bus>;
+ 				pinctrl-names = "default";
+@@ -834,6 +838,7 @@ hsi2c_9: i2c@0 {
+ 				reg = <0x0 0x1000>;
+ 				clocks = <&cmu_peric0 CLK_GOUT_PERIC0_USI02_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 372 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c9_bus>;
+ 				pinctrl-names = "default";
+@@ -879,6 +884,7 @@ hsi2c_10: i2c@10000 {
+ 				reg = <0x10000 0x1000>;
+ 				clocks = <&cmu_peric0 CLK_GOUT_PERIC0_USI02_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 373 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c10_bus>;
+ 				pinctrl-names = "default";
+@@ -907,6 +913,7 @@ hsi2c_11: i2c@0 {
+ 				reg = <0x0 0x1000>;
+ 				clocks = <&cmu_peric0 CLK_GOUT_PERIC0_USI03_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 376 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c11_bus>;
+ 				pinctrl-names = "default";
+@@ -952,6 +959,7 @@ hsi2c_12: i2c@10000 {
+ 				reg = <0x10000 0x1000>;
+ 				clocks = <&cmu_peric0 CLK_GOUT_PERIC0_USI03_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 377 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c12_bus>;
+ 				pinctrl-names = "default";
+@@ -1032,6 +1040,7 @@ hsi2c_13: i2c@0 {
+ 				reg = <0x0 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI04_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 390 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c13_bus>;
+ 				pinctrl-names = "default";
+@@ -1077,6 +1086,7 @@ hsi2c_14: i2c@10000 {
+ 				reg = <0x10000 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI04_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 391 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c14_bus>;
+ 				pinctrl-names = "default";
+@@ -1105,6 +1115,7 @@ hsi2c_15: i2c@0 {
+ 				reg = <0x0 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI05_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 394 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c15_bus>;
+ 				pinctrl-names = "default";
+@@ -1150,6 +1161,7 @@ hsi2c_16: i2c@10000 {
+ 				reg = <0x10000 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI05_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 395 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c16_bus>;
+ 				pinctrl-names = "default";
+@@ -1178,6 +1190,7 @@ hsi2c_17: i2c@0 {
+ 				reg = <0x0 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI06_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 398 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c17_bus>;
+ 				pinctrl-names = "default";
+@@ -1223,6 +1236,7 @@ hsi2c_18: i2c@10000 {
+ 				reg = <0x10000 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI06_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 399 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c18_bus>;
+ 				pinctrl-names = "default";
+@@ -1251,6 +1265,7 @@ hsi2c_19: i2c@0 {
+ 				reg = <0x0 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI07_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 402 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c19_bus>;
+ 				pinctrl-names = "default";
+@@ -1296,6 +1311,7 @@ hsi2c_20: i2c@10000 {
+ 				reg = <0x10000 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI07_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 403 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c20_bus>;
+ 				pinctrl-names = "default";
+@@ -1324,6 +1340,7 @@ hsi2c_21: i2c@0 {
+ 				reg = <0x0 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI08_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 406 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c21_bus>;
+ 				pinctrl-names = "default";
+@@ -1369,6 +1386,7 @@ hsi2c_22: i2c@10000 {
+ 				reg = <0x10000 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI08_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 407 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c22_bus>;
+ 				pinctrl-names = "default";
+@@ -1397,6 +1415,7 @@ hsi2c_23: i2c@0 {
+ 				reg = <0x0 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI09_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 410 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c23_bus>;
+ 				pinctrl-names = "default";
+@@ -1442,6 +1461,7 @@ hsi2c_24: i2c@10000 {
+ 				reg = <0x10000 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI09_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 411 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c24_bus>;
+ 				pinctrl-names = "default";
+@@ -1470,6 +1490,7 @@ hsi2c_25: i2c@0 {
+ 				reg = <0x0 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI10_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 414 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c25_bus>;
+ 				pinctrl-names = "default";
+@@ -1515,6 +1536,7 @@ hsi2c_26: i2c@10000 {
+ 				reg = <0x10000 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI10_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 415 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c26_bus>;
+ 				pinctrl-names = "default";
+@@ -1543,6 +1565,7 @@ hsi2c_27: i2c@0 {
+ 				reg = <0x0 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI11_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 418 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c27_bus>;
+ 				pinctrl-names = "default";
+@@ -1588,6 +1611,7 @@ hsi2c_28: i2c@10000 {
+ 				reg = <0x10000 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI11_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 419 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c28_bus>;
+ 				pinctrl-names = "default";
+@@ -1616,6 +1640,7 @@ hsi2c_29: i2c@0 {
+ 				reg = <0x0 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI12_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 422 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c29_bus>;
+ 				pinctrl-names = "default";
+@@ -1661,6 +1686,7 @@ hsi2c_30: i2c@10000 {
+ 				reg = <0x10000 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI12_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 423 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c30_bus>;
+ 				pinctrl-names = "default";
+@@ -1689,6 +1715,7 @@ hsi2c_31: i2c@0 {
+ 				reg = <0x0 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI13_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 426 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c31_bus>;
+ 				pinctrl-names = "default";
+@@ -1734,6 +1761,7 @@ hsi2c_32: i2c@10000 {
+ 				reg = <0x10000 0x1000>;
+ 				clocks = <&cmu_peric1 CLK_GOUT_PERIC1_USI13_I_PCLK>;
+ 				clock-names = "hsi2c";
++				clock-frequency = <400000>;
+ 				interrupts = <GIC_SPI 427 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&hsi2c32_bus>;
+ 				pinctrl-names = "default";
+@@ -1756,6 +1784,7 @@ hsi2c_1: i2c@10990000 {
+ 			reg = <0x10990000 0x1000>;
+ 			clocks = <&cmu_peric1 CLK_GOUT_PERIC1_HSI2C_CAM0_IPCLK>;
+ 			clock-names = "hsi2c";
++			clock-frequency = <400000>;
+ 			interrupts = <GIC_SPI 431 IRQ_TYPE_LEVEL_HIGH>;
+ 			pinctrl-0 = <&hsi2c1_bus>;
+ 			pinctrl-names = "default";
+@@ -1771,6 +1800,7 @@ hsi2c_2: i2c@109a0000 {
+ 			reg = <0x109a0000 0x1000>;
+ 			clocks = <&cmu_peric1 CLK_GOUT_PERIC1_HSI2C_CAM1_IPCLK>;
+ 			clock-names = "hsi2c";
++			clock-frequency = <400000>;
+ 			interrupts = <GIC_SPI 432 IRQ_TYPE_LEVEL_HIGH>;
+ 			pinctrl-0 = <&hsi2c2_bus>;
+ 			pinctrl-names = "default";
+@@ -1786,6 +1816,7 @@ hsi2c_3: i2c@109b0000 {
+ 			reg = <0x109b0000 0x1000>;
+ 			clocks = <&cmu_peric1 CLK_GOUT_PERIC1_HSI2C_CAM2_IPCLK>;
+ 			clock-names = "hsi2c";
++			clock-frequency = <400000>;
+ 			interrupts = <GIC_SPI 433 IRQ_TYPE_LEVEL_HIGH>;
+ 			pinctrl-0 = <&hsi2c3_bus>;
+ 			pinctrl-names = "default";
+@@ -1801,6 +1832,7 @@ hsi2c_4: i2c@109c0000 {
+ 			reg = <0x109c0000 0x1000>;
+ 			clocks = <&cmu_peric1 CLK_GOUT_PERIC1_HSI2C_CAM3_IPCLK>;
+ 			clock-names = "hsi2c";
++			clock-frequency = <400000>;
+ 			interrupts = <GIC_SPI 434 IRQ_TYPE_LEVEL_HIGH>;
+ 			pinctrl-0 = <&hsi2c4_bus>;
+ 			pinctrl-names = "default";

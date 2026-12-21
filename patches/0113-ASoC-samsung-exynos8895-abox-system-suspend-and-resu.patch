@@ -1,7 +1,7 @@
 From 23a93b03bfc66472060d08448acd4609f91de150 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Mon, 14 Dec 2026 21:06:16 +0200
-Subject: [PATCH 113/135] ASoC: samsung: exynos8895-abox: system suspend and
+Subject: [PATCH 113/136] ASoC: samsung: exynos8895-abox: system suspend and
  resume
 
 genpd powers pd_abox off during system sleep once all its devices are

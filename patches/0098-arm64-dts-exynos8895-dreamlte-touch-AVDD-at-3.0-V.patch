@@ -1,7 +1,7 @@
 From 97dc67eeba0f8e3bba4bf8493e9e99daab9263ee Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Sun, 13 Dec 2026 21:01:12 +0000
-Subject: [PATCH 098/135] arm64: dts: exynos8895-dreamlte: touch AVDD at 3.0 V
+Subject: [PATCH 098/136] arm64: dts: exynos8895-dreamlte: touch AVDD at 3.0 V
 
 The common DT sets tsp_avdd (LDO35) to the S8+'s 3.3 V; Samsung's dreamlte
 DT runs the S8's touch controller at 3.0 V. On one boot of four the S6SY761

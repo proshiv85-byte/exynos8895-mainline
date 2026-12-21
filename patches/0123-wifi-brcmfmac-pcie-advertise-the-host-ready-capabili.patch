@@ -1,7 +1,7 @@
 From 5d00a00a67be293eafe2f40baf49d38257250bf7 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Wed, 9 Dec 2026 16:22:57 +0000
-Subject: [PATCH 123/135] wifi: brcmfmac: pcie: advertise the host-ready
+Subject: [PATCH 123/136] wifi: brcmfmac: pcie: advertise the host-ready
  capability to shared rev 6+ firmware
 
 Firmware with PCIe shared version 6 or later reads a host capability

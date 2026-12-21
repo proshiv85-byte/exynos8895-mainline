@@ -1,7 +1,7 @@
 From f37e880d90c2b218ecaaba2811b880461bbaa2d1 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Tue, 15 Dec 2026 15:11:52 +0000
-Subject: [PATCH 134/135] arm64: dts: exynos8895: correct the comment on the
+Subject: [PATCH 134/136] arm64: dts: exynos8895: correct the comment on the
  GPU's suspend OPP
 
 opp-suspend puts the suspended GPU at its lowest OPP, which still requests
