@@ -1,4 +1,4 @@
-From 30471e0c75796ff0bb1d5896b8d90ef401e3d76d Mon Sep 17 00:00:00 2001
+From cecd24e6834853b7e4118003f3d6940a5f91888b Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Sun, 20 Dec 2026 14:25:24 +0000
 Subject: [PATCH] power: supply: max17042_battery: report the cycle count in
