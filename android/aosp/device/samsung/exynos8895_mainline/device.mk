@@ -181,6 +181,7 @@ PRODUCT_PACKAGES += \
 PRODUCT_COPY_FILES += \
     $(DEVICE_PATH)/camera/prebuilt/libc++_shared.so:$(TARGET_COPY_OUT_VENDOR)/lib64/libc++_shared.so \
     $(DEVICE_PATH)/camera/camera_hal.yaml:$(TARGET_COPY_OUT_VENDOR)/etc/libcamera/camera_hal.yaml \
+    $(DEVICE_PATH)/camera/camera_hal_dreamlte.yaml:$(TARGET_COPY_OUT_VENDOR)/etc/libcamera/camera_hal_dreamlte.yaml \
     $(DEVICE_PATH)/camera/media_profiles_V1_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_profiles_V1_0.xml \
     $(call find-copy-subdir-files,*,$(DEVICE_PATH)/camera/prebuilt/ipa,$(TARGET_COPY_OUT_VENDOR)/etc/libcamera/ipa) \
     frameworks/native/data/etc/android.hardware.camera.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.xml \

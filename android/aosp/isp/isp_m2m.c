@@ -150,6 +150,8 @@ struct cam {
 	u32 n_lens;
 	int last_pos;
 	bool scanning;
+	u32 af_last;		/* focus state of the last frame, and when */
+	u64 af_last_ns;
 	int peak, peak_req;	/* where the lens is instead of where the library left it */
 
 	struct camera2_shot *shot;
@@ -1034,6 +1036,8 @@ struct isp_ctx {
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *af_status;
 	spinlock_t af_lock;
+	u32 af_reset;		/* frames until the continuous focus starts */
+	bool af_begun;
 	bool af_auto, af_start;	/* continuous; a scan was asked for */
 	enum { AF_NONE, AF_WAIT, AF_SCAN, AF_DONE } af_single;
 	bool af_ok;
@@ -1065,6 +1069,17 @@ static void af_request(struct isp_ctx *ctx, struct cam *c, u32 w, u32 h)
 		aa->afMode = AA_AFMODE_OFF;
 		return;
 	}
+	/*
+	 * The library keeps the state of the previous stream and then does not
+	 * look for the focus: off for some frames makes it start over. Not when
+	 * a focused stream ended just now (a recording starts).
+	 */
+	if (!ctx->af_begun) {
+		ctx->af_begun = true;
+		if (c->af_last != AA_AFSTATE_PASSIVE_FOCUSED ||
+		    ktime_get_ns() - c->af_last_ns > 2 * NSEC_PER_SEC)
+			ctx->af_reset = 10;
+	}
 	spin_lock(&ctx->af_lock);
 	if (ctx->af_start) {
 		aa->afTrigger = AA_AF_TRIGGER_START;
@@ -1082,8 +1097,10 @@ static void af_request(struct isp_ctx *ctx, struct cam *c, u32 w, u32 h)
 			r[4] = 1000;
 		}
 	} else {
-		aa->afMode = AA_AFMODE_CONTINUOUS_PICTURE;
+		aa->afMode = ctx->af_reset ? AA_AFMODE_OFF : AA_AFMODE_CONTINUOUS_PICTURE;
 	}
+	if (ctx->af_reset)
+		ctx->af_reset--;
 	/* locked: the lens stays, whatever the library wants */
 	c->hold = !ctx->af_auto && ctx->af_single == AF_NONE;
 	spin_unlock(&ctx->af_lock);
@@ -1136,6 +1153,8 @@ static void af_result(struct isp_ctx *ctx, struct cam *c)
 		c3_lib_state(c);
 	spin_lock(&ctx->af_lock);
 	ctx->af_state = st;
+	c->af_last = st;
+	c->af_last_ns = ktime_get_ns();
 	/* the state before the scan does not count, and a scan has an end */
 	if (ctx->af_single == AF_WAIT && scan)
 		ctx->af_single = AF_SCAN;

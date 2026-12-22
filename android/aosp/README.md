@@ -31,10 +31,10 @@ own device tree, [`device/samsung/exynos8895_mainline`](device/samsung/exynos889
 | Display, touch, GPU | works; every frame is GPU-composed (one plane for drm_hwcomposer) |
 | Wi-Fi | works |
 | Bluetooth | works: pairing, A2DP headphones |
-| Audio | loudspeaker works; headphones and mics untested; no call audio |
+| Audio | loudspeaker and main mic work; headphones untested; no call audio |
 | Sensors | works: auto-rotate, auto-brightness, proximity |
 | Charging, USB (adb) | works; Android's suspend drops the USB connection (no VBUS wakelock): `settings put global stay_on_while_plugged_in 7` |
-| Cameras | rear (12 MP sensor, binned to 2016x1512) and front (1632x1224) at 30 fps through the hardware ISP, autofocus, tap to focus; video recording untested |
+| Cameras | rear (12 MP sensor, binned to 2016x1512) and front (1632x1224) at 30 fps through the hardware ISP, autofocus, tap to focus; video 1080p (rear) and 720p (front) with sound, 15 fps in the dark with the front camera |
 | Modem, NFC, fingerprint | not yet |
 
 ## Building
@@ -97,6 +97,10 @@ Things that are not obvious from the device tree:
   statistics of the companion chip (S5C73C3). The calibration comes from the
   camera modules' own flash and EEPROM when the module loads, so `vendor.isp`
   loads it apart from the others and starts the camera provider when done.
+  The camera provider picks the orientation of the rear sensor by model: the
+  S8's is mounted 180 degrees from the S8+'s.
+- **Recording profiles:** zygote caches `media_profiles_V1_0.xml`; after a
+  change only a restart of the framework shows it to apps.
 - **Heap:** without a dalvik heap profile ART runs with 16 MB and apps crash
   in a loop (`phone-xhdpi-4096-dalvik-heap.mk`).
 - **Reboot:** Android's reboot reasons ("shell", "userrequested") match no
@@ -105,11 +109,13 @@ Things that are not obvious from the device tree:
 
 ## Open
 
-- headphones, mics, call audio
+- headphones, call audio
 - hardware composition (DECON windows as DRM planes), present timing (frames
   reach the panel a refresh late)
 - a VBUS wakelock, so USB survives Android's suspend
 - one kernel panic under load (instruction abort on a big core)
 - modem
+- video is encoded in software: longer 1080p recordings drop frames on a hot
+  phone
 - cameras: full resolution photos, phase detection autofocus (the companion
   chip delivers it in the full sensor modes only)

@@ -30,6 +30,8 @@
 #include <aidl/android/hardware/camera/provider/ICameraProviderCallback.h>
 #include <aidlcommonsupport/NativeHandle.h>
 #include <android-base/logging.h>
+#include <android-base/properties.h>
+#include <android-base/strings.h>
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
 #include <cutils/native_handle.h>
@@ -787,6 +789,10 @@ public:
 int main()
 {
 	ABinderProcess_setThreadPoolMaxThreadCount(6);
+
+	/* the S8's rear sensor is mounted the other way round */
+	if (android::base::StartsWith(android::base::GetProperty("ro.boot.bootloader", ""), "G950"))
+		setenv("LIBCAMERA_HAL_CONFIG", "/vendor/etc/libcamera/camera_hal_dreamlte.yaml", 1);
 
 	void *lib = dlopen(kHalPath, RTLD_NOW);
 	if (!lib) {

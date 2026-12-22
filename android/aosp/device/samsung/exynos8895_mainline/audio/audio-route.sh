@@ -22,6 +22,8 @@ m "OUT3 Demux" HPOUT4
 # limiter off behind Maxim DSM speaker protection; without DSM the amp's
 # limiter (ALC, on by default) stays on.
 m "Speaker Volume" 20
+# main mic, without the DC step at the start of a recording
+m "IN3L HPF Switch" 1
 m "AIF1TX1 Input 1" IN3L
 m "AIF1TX2 Input 1" IN3L
 log -t audio-route "routes set"

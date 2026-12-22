@@ -124,6 +124,7 @@
         <ImageDecoding memCap="20000000" />
     </CamcorderProfiles>
 
+    <!-- front: 1632x1224, too narrow for 1080p -->
     <CamcorderProfiles cameraId="1">
         <EncoderProfile quality="qvga" fileFormat="mp4" duration="60">
             <Video codec="h264" bitRate="1000000" width="320" height="240" frameRate="30" />
@@ -135,10 +136,6 @@
         </EncoderProfile>
         <EncoderProfile quality="720p" fileFormat="mp4" duration="60">
             <Video codec="h264" bitRate="10000000" width="1280" height="720" frameRate="30" />
-            <Audio codec="aac" bitRate="96000" sampleRate="48000" channels="1" />
-        </EncoderProfile>
-        <EncoderProfile quality="1080p" fileFormat="mp4" duration="60">
-            <Video codec="h264" bitRate="17000000" width="1920" height="1080" frameRate="30" />
             <Audio codec="aac" bitRate="96000" sampleRate="48000" channels="1" />
         </EncoderProfile>
         <EncoderProfile quality="timelapseqvga" fileFormat="mp4" duration="30">
@@ -153,11 +150,6 @@
         </EncoderProfile>
         <EncoderProfile quality="timelapse720p" fileFormat="mp4" duration="30">
             <Video codec="h264" bitRate="10000000" width="1280" height="720" frameRate="30" />
-            <!-- audio setting is ignored -->
-            <Audio codec="aac" bitRate="96000" sampleRate="48000" channels="1" />
-        </EncoderProfile>
-        <EncoderProfile quality="timelapse1080p" fileFormat="mp4" duration="30">
-            <Video codec="h264" bitRate="17000000" width="1920" height="1080" frameRate="30" />
             <!-- audio setting is ignored -->
             <Audio codec="aac" bitRate="96000" sampleRate="48000" channels="1" />
         </EncoderProfile>
