@@ -1,0 +1,33 @@
+From 3eeda684f82c7174adfe6fb15fd14ce2eead715f Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Tue, 22 Dec 2026 15:18:21 +0200
+Subject: [PATCH 141/141] Input: s6sy761 - report a pressure of at least 1
+
+Samsung's driver (sec_ts) reports a pressure of 1 when the controller
+gives 0 for a finger on the screen. Android takes a contact without
+pressure for a hovering one, so do the same.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/input/touchscreen/s6sy761.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+index d9d4266f4..5b4ac6983 100644
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -154,6 +154,14 @@ static void s6sy761_report_coordinates(struct s6sy761_data *sdata,
+ 		  ((event[7] & S6SY761_MASK_TOUCH_TYPE) >> 6);
+ 	bool palm = type == S6SY761_TOUCHTYPE_PALM;
+ 
++	/*
++	 * The controller may report no pressure for a finger on the screen.
++	 * Userspace can take that for hovering (Android does), so report at
++	 * least 1, as the vendor driver does.
++	 */
++	if (!z)
++		z = 1;
++
+ 	input_mt_slot(sdata->input, tid);
+ 
+ 	/* the controller's palm detection: libinput ignores palm contacts */

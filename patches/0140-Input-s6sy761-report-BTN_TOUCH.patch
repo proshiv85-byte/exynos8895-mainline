@@ -1,0 +1,42 @@
+From 9f875a3ce6acb41196cb2bdcdbb062d68df76083 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Tue, 22 Dec 2026 15:18:21 +0200
+Subject: [PATCH 140/141] Input: s6sy761 - report BTN_TOUCH
+
+The driver sets up its slots with INPUT_MT_DIRECT, which announces
+BTN_TOUCH and the single-touch axes, but never calls
+input_mt_sync_frame(), so none of them is ever reported. Android takes a
+touchscreen that has BTN_TOUCH but doesn't press it for one with
+hovering fingers: every touch arrived as HOVER_ENTER, HOVER_MOVE and
+HOVER_EXIT, and nothing could be tapped. libinput only looks at the
+slots and isn't affected.
+
+Tested on a Galaxy S8 (SM-G950F) with AOSP 17, together with the next
+patch: touch works.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/input/touchscreen/s6sy761.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+index 38eeda5a9..d9d4266f4 100644
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -165,6 +165,8 @@ static void s6sy761_report_coordinates(struct s6sy761_data *sdata,
+ 	input_report_abs(sdata->input, ABS_MT_TOUCH_MINOR, minor);
+ 	input_report_abs(sdata->input, ABS_MT_PRESSURE, z);
+ 
++	/* emits BTN_TOUCH; without it Android treats the contacts as hovering */
++	input_mt_sync_frame(sdata->input);
+ 	input_sync(sdata->input);
+ }
+ 
+@@ -174,6 +176,7 @@ static void s6sy761_report_release(struct s6sy761_data *sdata,
+ 	input_mt_slot(sdata->input, tid);
+ 	input_mt_report_slot_state(sdata->input, MT_TOOL_FINGER, false);
+ 
++	input_mt_sync_frame(sdata->input);
+ 	input_sync(sdata->input);
+ }
+ 

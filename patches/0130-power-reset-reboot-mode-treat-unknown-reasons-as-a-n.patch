@@ -1,7 +1,7 @@
 From 9bed4ce96b242855437097afea63d5c3434a682b Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Thu, 17 Dec 2026 23:22:48 +0200
-Subject: [PATCH 130/139] power: reset: reboot-mode: treat unknown reasons as a
+Subject: [PATCH 130/141] power: reset: reboot-mode: treat unknown reasons as a
  normal reboot
 
 Android passes reboot reasons that name no reboot mode ("shell",

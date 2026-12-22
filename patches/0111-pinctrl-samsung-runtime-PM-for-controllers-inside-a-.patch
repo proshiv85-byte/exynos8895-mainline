@@ -1,7 +1,7 @@
 From 6d6edd3a5f97b707abfe773a80381c59b80df43a Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Mon, 14 Dec 2026 21:02:07 +0200
-Subject: [PATCH 111/139] pinctrl: samsung: runtime PM for controllers inside a
+Subject: [PATCH 111/141] pinctrl: samsung: runtime PM for controllers inside a
  power domain
 
 The Exynos8895 A-Box pin controller (13e60000, gph0/1/3, only used by
