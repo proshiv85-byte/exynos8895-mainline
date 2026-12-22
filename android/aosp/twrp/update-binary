@@ -1,0 +1,104 @@
+#!/sbin/sh
+#
+# TWRP installer for AOSP 17 on the mainline kernel, Galaxy S8+ (SM-G955F)
+# and S8 (SM-G950F): the same images serve both.
+#
+# Checks the phone, the partitions and the images in this zip first, then
+# writes VENDOR, SYSTEM and BOOT and verifies each of them. Does not touch
+# /data: format it in TWRP when coming from another ROM.
+
+OUTFD=/proc/self/fd/$2
+ZIP=$3
+TMP=/tmp/aosp-mainline
+
+ui_print() { printf 'ui_print %s\nui_print\n' "$*" >> "$OUTFD"; }
+progress() { echo "set_progress $1" >> "$OUTFD"; }
+abort() { ui_print "ERROR: $*"; ui_print "Nothing was written."; rm -rf "$TMP"; exit 1; }
+fail() {
+	ui_print "ERROR: $*"
+	ui_print "The phone will not boot until a ROM is"
+	ui_print "flashed successfully. TWRP still works."
+	rm -rf "$TMP"; exit 1
+}
+
+rm -rf "$TMP"; mkdir -p "$TMP"
+unzip -o -q "$ZIP" SHA256SUMS sparse_write build-info -d "$TMP" || abort "cannot extract from the zip"
+chmod 755 "$TMP/sparse_write"
+
+ui_print " "
+ui_print "AOSP 17 on the mainline kernel"
+ui_print "Galaxy S8+ / S8 (Exynos)"
+ui_print "$(cat "$TMP/build-info")"
+ui_print " "
+
+# ---- checks: nothing is written before all of them pass
+bl=$(getprop ro.boot.bootloader)
+[ -n "$bl" ] || bl=$(getprop ro.bootloader)
+case "$bl" in
+	G955F*) ui_print "Phone: Galaxy S8+ ($bl)" ;;
+	G950F*) ui_print "Phone: Galaxy S8 ($bl)" ;;
+	*) abort "only for the SM-G955F and SM-G950F (bootloader: '${bl:-unknown}')" ;;
+esac
+
+part() {
+	for d in /dev/block/by-name /dev/block/platform/11120000.ufs/by-name; do
+		[ -e "$d/$1" ] && { readlink -f "$d/$1"; return; }
+	done
+}
+BOOT=$(part BOOT); SYSTEM=$(part SYSTEM); VENDOR=$(part VENDOR); HIDDEN=$(part HIDDEN)
+[ -b "$BOOT" ] && [ -b "$SYSTEM" ] || abort "BOOT or SYSTEM partition not found"
+[ -b "$VENDOR" ] || abort "no VENDOR partition: the phone has to be repartitioned for Treble first"
+[ -b "$HIDDEN" ] || abort "no HIDDEN partition: Android needs it for /metadata"
+
+# SHA256SUMS: <file> <sum in the zip> <sum on the partition> <size on the partition>
+field() { while read -r f a b c; do [ "$f" = "$1" ] && eval "echo \$$2"; done < "$TMP/SHA256SUMS"; }
+check_fits() {
+	have=$(blockdev --getsize64 "$2"); need=$(field "$1" c)
+	[ -n "$need" ] && [ -n "$have" ] && [ "$have" -ge "$need" ] ||
+		abort "$1 needs $need bytes, the partition has ${have:-unknown}"
+}
+check_fits boot.img "$BOOT"
+check_fits system.img "$SYSTEM"
+check_fits vendor.img "$VENDOR"
+
+for m in /system_root /system /vendor; do umount "$m" 2>/dev/null; done
+for p in "$SYSTEM" "$VENDOR"; do
+	grep -q "^$p " /proc/mounts && abort "$p is still mounted: unmount it in TWRP (Mount)"
+done
+
+ui_print "Checking the zip..."
+for i in boot.img vendor.img system.img; do
+	got=$(unzip -p "$ZIP" $i | sha256sum | cut -d' ' -f1)
+	[ "$got" = "$(field $i a)" ] || abort "$i in the zip is damaged: copy or download it again"
+done
+progress 0.2
+
+# ---- flash; BOOT last, so an interrupted install keeps the old kernel
+verify() {
+	sync; echo 3 > /proc/sys/vm/drop_caches
+	got=$(head -c "$(field "$1" c)" "$2" | sha256sum | cut -d' ' -f1)
+	[ "$got" = "$(field "$1" b)" ] || fail "$1: the partition does not match after writing"
+	ui_print "  verified"
+}
+ui_print "Writing VENDOR..."
+unzip -p "$ZIP" vendor.img | "$TMP/sparse_write" "$VENDOR" 2>"$TMP/err" || fail "VENDOR: $(tail -n 1 "$TMP/err")"
+verify vendor.img "$VENDOR"
+progress 0.3
+ui_print "Writing SYSTEM (takes a while)..."
+unzip -p "$ZIP" system.img | "$TMP/sparse_write" "$SYSTEM" 2>"$TMP/err" || fail "SYSTEM: $(tail -n 1 "$TMP/err")"
+progress 0.7
+verify system.img "$SYSTEM"
+progress 0.95
+ui_print "Writing BOOT..."
+unzip -p "$ZIP" boot.img > "$BOOT" || fail "writing BOOT failed"
+verify boot.img "$BOOT"
+progress 1.0
+
+rm -rf "$TMP"
+ui_print " "
+ui_print "Done."
+ui_print "Coming from another ROM? Before rebooting:"
+ui_print "  Wipe > Format Data (erases the phone)"
+ui_print "Updating this ROM? Just reboot."
+ui_print " "
+exit 0

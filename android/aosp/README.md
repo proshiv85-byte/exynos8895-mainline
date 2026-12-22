@@ -2,9 +2,11 @@
 
 > [!WARNING]
 > **Experimental.** A plain AOSP 17 build for the Exynos 8895 phones, running
-> on this repository's mainline kernel instead of Samsung's 4.4. Tested on the
-> S8+ only. userdebug, SELinux permissive. Flashing it replaces SYSTEM, VENDOR
-> and BOOT: keep TWRP and backups at hand.
+> on this repository's mainline kernel instead of Samsung's 4.4. Developed on
+> the S8+; the same images also run on the S8 (touch, cameras, Wi-Fi,
+> Bluetooth and auto-rotate tested). Not tried on the Note 8. userdebug,
+> SELinux permissive. Flashing it replaces SYSTEM, VENDOR and BOOT: keep TWRP
+> and backups at hand.
 
 Unlike [`../README.md`](../README.md) (the stock dream2lte ROM booted on
 mainline, SYSTEM and VENDOR untouched), this is AOSP built from source with an
@@ -66,6 +68,18 @@ flashed `vendor.img` replaces: collect them first.
                simg2img /data/vendor.img $P/VENDOR &&
                dd if=/data/boot-sboot.img of=$P/BOOT bs=1M &&
                rm /data/*.img'
+
+`system.img` and `vendor.img` are sparse images: write them with `simg2img` or
+TWRP's Install Image, not with `dd`.
+
+Or as one zip for TWRP, for the S8+ and the S8:
+
+    android/aosp/make-twrp-zip.sh $OUT/boot-sboot.img $OUT/system.img $OUT/vendor.img
+
+It checks the model, the partitions and the images before it writes anything,
+and verifies each partition afterwards. It needs a VENDOR partition and leaves
+`/data` alone. Tested on the S8+ as an update. The zip contains Samsung's
+firmware: don't publish it.
 
 `/data` is USERDATA, unencrypted ext4. Coming from another system, format it
 first (TWRP: Wipe, Format Data).

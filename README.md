@@ -4,8 +4,9 @@ Mainline Linux for the **Samsung Galaxy S8, S8+ and Note 8 (Exynos 8895)**,
 made for the [ARMtix (Artix Linux) port](https://github.com/proshiv85-byte/armtix-on-s8plus).
 One kernel and one boot image for all three: the boot shim picks the device
 tree for the phone it boots on. It is developed and tested on the **S8+
-(SM-G955F, "dream2lte")**; the **S8 (SM-G950F, "dreamlte")** and the **Note 8
-(SM-N950F, "greatlte")** are **untested** (I only have an S8+), see
+(SM-G955F, "dream2lte")**. The [AOSP 17 build](android/aosp/README.md) also
+runs on an **S8 (SM-G950F, "dreamlte")**; the **Note 8 (SM-N950F,
+"greatlte")** is **untested** (I only have an S8+), see
 [Other phones](#other-phones-s8-note-8).
 
 > [!NOTE]
@@ -233,8 +234,10 @@ kernel's charger driver charges meanwhile (QC 2.0 included).
 The Galaxy S8 and the Note 8 have the same SoC, PMICs and most of the
 peripherals of the S8+, so the boot image and the kernel are the same; only
 the device tree differs (`exynos8895-dreamlte.dts`, `exynos8895-greatlte.dts`,
-written from the vendor device trees). **Neither has been tried on a real
-phone.** What differs:
+written from the vendor device trees). On an S8 the
+[AOSP 17 build](android/aosp/README.md) has been tested: touch, cameras,
+Wi-Fi, Bluetooth and auto-rotate work. **The Note 8 has not been tried on a
+real phone.** What differs:
 
 - S8: smaller panel and battery (3000 mAh), its own magnetometer calibration
   and accelerometer mounting. The touchscreen is a Samsung S6SY761 on some
