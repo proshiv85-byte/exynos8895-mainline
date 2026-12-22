@@ -1,7 +1,7 @@
 From aa7b2a8e1ae5846a12ef99da39aa489eb41fd9fa Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Wed, 16 Dec 2026 23:29:34 +0000
-Subject: [PATCH 144/145] power: supply: max77865: limit the charging time
+Subject: [PATCH 147/148] power: supply: max77865: limit the charging time
 
 A worn battery may never get down to the termination current and would be
 charged for ever. As the vendor kernel does, stop after three hours at the
