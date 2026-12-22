@@ -1,7 +1,7 @@
 From e1799edff07eb35d11295d8ec2efc856db9cdd1f Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Wed, 16 Dec 2026 23:29:34 +0000
-Subject: [PATCH 139/142] power: supply: max77865: reduced charge currents by
+Subject: [PATCH 142/145] power: supply: max77865: reduced charge currents by
  battery size
 
 The charge currents for a cool and a warm battery were those of the Galaxy

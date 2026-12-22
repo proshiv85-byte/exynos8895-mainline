@@ -1,7 +1,7 @@
 From c7ffe8742416f5d85a6ef7e11c41d976641b8c88 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Wed, 16 Dec 2026 23:29:34 +0000
-Subject: [PATCH 140/142] power: supply: max77865: stop charging when the USB
+Subject: [PATCH 143/145] power: supply: max77865: stop charging when the USB
  port is hot
 
 The USB port has a temperature sensor, but nothing acted on it below the

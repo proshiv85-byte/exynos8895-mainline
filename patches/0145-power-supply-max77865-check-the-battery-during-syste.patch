@@ -1,7 +1,7 @@
 From c12089ffaa29fd7aca541eab087688e8ce00e2c1 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Wed, 16 Dec 2026 23:30:09 +0000
-Subject: [PATCH 142/142] power: supply: max77865: check the battery during
+Subject: [PATCH 145/145] power: supply: max77865: check the battery during
  system sleep
 
 While the system slept with a charger connected, nothing looked at the
