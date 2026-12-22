@@ -7,6 +7,10 @@
 # kernel = shim.bin, the payload of the AOSP boot image (BOARD_PREBUILT kernel
 # of device/samsung/exynos8895_mainline). DEV_RECOVERY (default 1): resets of
 # the new kernel go to TWRP.
+#
+# KSU=<KernelSU-Next checkout> builds KernelSU in (root through the KernelSU
+# Next manager app): its kernel/ is linked to linux/drivers/kernelsu for the
+# build only, so the other kernels of this repository never see it.
 set -e
 cd "$(dirname "$0")/../.."
 TOP=$PWD
@@ -23,12 +27,27 @@ FRAGS="config/exynos8895.fragment android/kernel.fragment android/aosp/kernel.fr
 sed "s|@FIRMWARE_DIR@|$TOP/out/firmware|" android/kernel.fragment > "$B/android.fragment"
 # no built-in initramfs: the boot image carries the AOSP ramdisk
 echo 'CONFIG_INITRAMFS_SOURCE=""' > "$B/local.fragment"
-if [ ! -f "$B/.config" ] || [ -n "$(find $FRAGS -newer "$B/.config")" ]; then
+KSU_LINK=linux/drivers/kernelsu
+rm -f "$KSU_LINK"
+if [ -n "$KSU" ]; then
+	KSU=$(realpath "$KSU")
+	[ -f "$KSU/kernel/Kconfig" ] || { echo "KSU=$KSU: no kernel/Kconfig" >&2; exit 1; }
+	ln -s "$KSU/kernel" "$KSU_LINK"
+	trap 'rm -f "$TOP/$KSU_LINK"' EXIT
+	echo 'CONFIG_KSU=y' >> "$B/local.fragment"
+fi
+# reconfigure when a fragment changed or KernelSU was switched on or off
+KSU_STATE="ksu=${KSU:+$(git -C "$KSU" describe --tags --always)}"
+if [ ! -f "$B/.config" ] || [ -n "$(find $FRAGS -newer "$B/.config")" ] ||
+   [ "$(cat "$B/ksu.state" 2>/dev/null)" != "$KSU_STATE" ]; then
 	$M defconfig >/dev/null
 	linux/scripts/kconfig/merge_config.sh -m -O "$B" "$B/.config" config/exynos8895.fragment \
 		"$B/local.fragment" "$B/android.fragment" android/aosp/kernel.fragment >/dev/null
 	$M olddefconfig >/dev/null
+	echo "$KSU_STATE" > "$B/ksu.state"
 fi
+[ -z "$KSU" ] || grep -q '^CONFIG_KSU=y' "$B/.config" || {
+	echo "CONFIG_KSU did not stick (needs KPROBES, EXT4_FS)" >&2; exit 1; }
 $M Image dtbs modules
 # the camera ISP, around Samsung's FIMC-IS libraries
 $M M="$TOP/android/aosp/isp" MO="$B/isp8895" modules

@@ -1,7 +1,7 @@
 From 01c7799d11e972da9b80f5b800be8a124af23e24 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Mon, 14 Dec 2026 18:22:06 +0200
-Subject: [PATCH 105/141] misc: bcm4773: export the accelerometer mount matrix
+Subject: [PATCH 105/142] misc: bcm4773: export the accelerometer mount matrix
 
 Read mount-matrix from the device tree and expose it on ssp-accel as
 in_mount_matrix, so iio-sensor-proxy turns the screen the right way.

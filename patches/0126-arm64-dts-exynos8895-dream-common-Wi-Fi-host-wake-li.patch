@@ -1,7 +1,7 @@
 From d96ff9813c2d883097f867258896969a2779c05d Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Tue, 15 Dec 2026 13:04:54 +0000
-Subject: [PATCH 126/141] arm64: dts: exynos8895-dream-common: Wi-Fi host wake
+Subject: [PATCH 126/142] arm64: dts: exynos8895-dream-common: Wi-Fi host wake
  line
 
 Describe the PCIe root port and the BCM4361 behind it, with the chip's

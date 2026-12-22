@@ -1,7 +1,7 @@
 From cd9a49fe869fa438b547e15578bdca620e7afe80 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Thu, 17 Dec 2026 23:22:48 +0200
-Subject: [PATCH 128/141] Input: stmfts - read only the pending events on FTS8
+Subject: [PATCH 128/142] Input: stmfts - read only the pending events on FTS8
 
 The interrupt handler reads the whole event FIFO, 32 events of 8 bytes,
 on every interrupt. On the Galaxy S8+ (FTS8) that read alone took about

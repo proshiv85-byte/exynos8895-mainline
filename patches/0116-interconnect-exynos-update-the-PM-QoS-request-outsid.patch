@@ -1,7 +1,7 @@
 From 1116558f348202aa66c1b0a8e9fc75d985c53b57 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Tue, 15 Dec 2026 12:36:21 +0000
-Subject: [PATCH 116/141] interconnect: exynos: update the PM QoS request
+Subject: [PATCH 116/142] interconnect: exynos: update the PM QoS request
  outside the icc lock
 
 .set() runs with the interconnect lock held, and dev_pm_qos_update_request()

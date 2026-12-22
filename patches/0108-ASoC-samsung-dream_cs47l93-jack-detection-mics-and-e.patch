@@ -1,7 +1,7 @@
 From f71e38c1d37fa1ef0b8555279655872f44c69b99 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Mon, 14 Dec 2026 18:32:03 +0200
-Subject: [PATCH 108/141] ASoC: samsung: dream_cs47l93: jack detection, mics
+Subject: [PATCH 108/142] ASoC: samsung: dream_cs47l93: jack detection, mics
  and earpiece
 
 Jack detection: mainline madera has no accessory detection, so the card

@@ -1,7 +1,7 @@
 From f3d8c83c1738332d0ad7e3818194fc92b2eb08bd Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Tue, 22 Dec 2026 10:10:20 +0200
-Subject: [PATCH 138/141] media: i2c: s5k3h1: add a black level control
+Subject: [PATCH 138/142] media: i2c: s5k3h1: add a black level control
 
 The sensor adds an offset of 64 (10 bit) to its data. The camera ISP of
 the Exynos 8895 wants data without one: make it settable. The register is

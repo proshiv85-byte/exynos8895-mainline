@@ -1,7 +1,7 @@
 From 17a8632235c3682926e7fe6840d33442bd602fe9 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Sun, 13 Dec 2026 20:58:28 +0000
-Subject: [PATCH 103/141] arm64: dts: exynos8895-dreamlte: the rear camera is
+Subject: [PATCH 103/142] arm64: dts: exynos8895-dreamlte: the rear camera is
  mounted at 270 degrees
 
 The common DT gives the rear camera the S8+'s rotation of 90 degrees; on

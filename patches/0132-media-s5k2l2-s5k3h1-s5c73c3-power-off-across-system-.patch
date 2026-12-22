@@ -1,7 +1,7 @@
 From 262d89a450ba38a2880ec67041852fd8c21be905 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Thu, 17 Dec 2026 23:22:48 +0200
-Subject: [PATCH 132/141] media: s5k2l2, s5k3h1, s5c73c3: power off across
+Subject: [PATCH 132/142] media: s5k2l2, s5k3h1, s5c73c3: power off across
  system sleep
 
 These drivers had only runtime PM ops, so a sensor or the companion

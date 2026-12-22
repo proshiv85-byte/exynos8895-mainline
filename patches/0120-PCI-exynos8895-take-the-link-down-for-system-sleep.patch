@@ -1,7 +1,7 @@
 From 4b2c52893cd3352246d3a12ba8ba3006f0ab82a4 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Tue, 15 Dec 2026 13:04:53 +0000
-Subject: [PATCH 120/141] PCI: exynos8895: take the link down for system sleep
+Subject: [PATCH 120/142] PCI: exynos8895: take the link down for system sleep
 
 As the vendor driver does before every system sleep: PME_Turn_Off and the
 wait for L2/L3 Ready through the ELBI message registers, then PERST#

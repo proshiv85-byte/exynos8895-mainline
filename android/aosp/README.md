@@ -84,6 +84,27 @@ firmware: don't publish it.
 `/data` is USERDATA, unencrypted ext4. Coming from another system, format it
 first (TWRP: Wipe, Format Data).
 
+## Root: KernelSU Next
+
+    git clone https://github.com/KernelSU-Next/KernelSU-Next <dir>
+    git -C <dir> checkout <release tag>
+    KSU=<dir> android/aosp/build-kernel.sh
+
+builds [KernelSU Next](https://github.com/KernelSU-Next/KernelSU-Next) into the
+kernel (it can't be a module here: it needs kernel symbols that are not
+exported, which its own loader would patch in). `drivers/kernelsu` is linked to
+the checkout only during that build. Install the manager APK of the same
+release.
+
+On 7.3 and later the checkout needs commit f52c4d7b (first syscall argument in
+`orig_x0`), which is in the `dev` branch but not in v3.4.2:
+
+    git -C <dir> cherry-pick -n f52c4d7b
+
+Without it the manager works but every `su` fails with "Bad file descriptor".
+Tested with v3.4.2 plus that commit: `su` gives root to an app allowed in the
+manager, and does not exist for the others.
+
 ## Notes
 
 Things that are not obvious from the device tree:

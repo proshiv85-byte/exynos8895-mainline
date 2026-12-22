@@ -1,7 +1,7 @@
 From 1d09c9f025f72cf694ec4a7eafdd11784c5b4f37 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Tue, 22 Dec 2026 10:10:20 +0200
-Subject: [PATCH 137/141] media: exynos8895-csis: offer unpacked RAW10 on the
+Subject: [PATCH 137/142] media: exynos8895-csis: offer unpacked RAW10 on the
  front receiver too
 
 The front camera's receiver stores RAW10 packed or, in legacy storage,
