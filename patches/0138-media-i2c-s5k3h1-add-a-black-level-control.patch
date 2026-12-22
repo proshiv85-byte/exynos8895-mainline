@@ -1,0 +1,59 @@
+From f3d8c83c1738332d0ad7e3818194fc92b2eb08bd Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Tue, 22 Dec 2026 10:10:20 +0200
+Subject: [PATCH 138/139] media: i2c: s5k3h1: add a black level control
+
+The sensor adds an offset of 64 (10 bit) to its data. The camera ISP of
+the Exynos 8895 wants data without one: make it settable. The register is
+only taken over when streaming starts.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/media/i2c/s5k3h1.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/i2c/s5k3h1.c b/drivers/media/i2c/s5k3h1.c
+index 89ebc93c1..c8588a996 100644
+--- a/drivers/media/i2c/s5k3h1.c
++++ b/drivers/media/i2c/s5k3h1.c
+@@ -49,6 +49,9 @@
+ #define S5K3H1_VTS_MAX			0xffff
+ 
+ #define S5K3H1_REG_TEST_PATTERN		CCI_REG16(0x0600)
++/* 10 bit; only taken over when streaming starts */
++#define S5K3H1_REG_BLACK_LEVEL		CCI_REG16(0x0c80)
++#define S5K3H1_BLACK_LEVEL_DEFAULT	64
+ 
+ #define to_s5k3h1(_sd)			container_of(_sd, struct s5k3h1, sd)
+ 
+@@ -357,6 +360,10 @@ static int s5k3h1_set_ctrl(struct v4l2_ctrl *ctrl)
+ 		cci_write(s5k3h1->regmap, S5K3H1_REG_VTS,
+ 			  ctrl->val + mode->height, &ret);
+ 		break;
++	case V4L2_CID_BLACK_LEVEL:
++		cci_write(s5k3h1->regmap, S5K3H1_REG_BLACK_LEVEL, ctrl->val,
++			  &ret);
++		break;
+ 	case V4L2_CID_TEST_PATTERN:
+ 		cci_write(s5k3h1->regmap, S5K3H1_REG_TEST_PATTERN, ctrl->val,
+ 			  &ret);
+@@ -400,7 +407,7 @@ static int s5k3h1_init_controls(struct s5k3h1 *s5k3h1)
+ 	s64 hblank, vblank;
+ 	int ret;
+ 
+-	v4l2_ctrl_handler_init(hdl, 12);
++	v4l2_ctrl_handler_init(hdl, 13);
+ 
+ 	s5k3h1->link_freq = v4l2_ctrl_new_int_menu(hdl, &s5k3h1_ctrl_ops,
+ 					V4L2_CID_LINK_FREQ,
+@@ -447,6 +454,10 @@ static int s5k3h1_init_controls(struct s5k3h1 *s5k3h1)
+ 				     ARRAY_SIZE(s5k3h1_test_pattern_menu) - 1,
+ 				     0, 0, s5k3h1_test_pattern_menu);
+ 
++	/* the ISP of the SoC wants data without an offset */
++	v4l2_ctrl_new_std(hdl, &s5k3h1_ctrl_ops, V4L2_CID_BLACK_LEVEL,
++			  0, 255, 1, S5K3H1_BLACK_LEVEL_DEFAULT);
++
+ 	s5k3h1->hflip = v4l2_ctrl_new_std(hdl, &s5k3h1_ctrl_ops,
+ 					  V4L2_CID_HFLIP, 0, 1, 1, 0);
+ 	if (s5k3h1->hflip)

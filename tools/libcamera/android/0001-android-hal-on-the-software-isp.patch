@@ -1,0 +1,1269 @@
+diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
+index 8936d8f..f036bad 100644
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -33,6 +33,7 @@
+ #include "libcamera/internal/pipeline_handler.h"
+ #include "libcamera/internal/shared_mem_object.h"
+ #include "libcamera/internal/software_isp/debayer_params.h"
++#include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
+ namespace libcamera {
+ 
+@@ -97,6 +98,10 @@ private:
+ 	void inputReady(FrameBuffer *input);
+ 	void outputReady(FrameBuffer *output);
+ 	std::unique_ptr<Debayer> debayer_;
++	/* owned by the CPU debayer, null with the GPU one */
++	SwStatsCpu *swStats_ = nullptr;
++	Rectangle activeArea_;
++	Size inputSize_;
+ 	Thread ispWorkerThread_;
+ 	SharedMemObject<DebayerParams> sharedParams_;
+ 	DebayerParams debayerParams_;
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 8e098bd..0c191d7 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -11,6 +11,7 @@
+ 
+ #pragma once
+ 
++#include <mutex>
+ #include <stdint.h>
+ #include <vector>
+ 
+@@ -87,15 +88,18 @@ public:
+ 
+ 	Signal<uint32_t, uint32_t> statsReady;
+ 
++	void setFocusWindow(const Rectangle &window);
++
+ private:
+-	/* The focus window is the centre half of the stats window */
++	/* The focus window of the frame, the centre half when none is set */
+ 	bool isFocusLine(unsigned int y) const
+ 	{
+-		unsigned int y0 = window_.y + window_.height / 4;
+-
+-		return y >= y0 && y < y0 + window_.height / 2;
++		return y >= static_cast<unsigned int>(focus_.y) &&
++		       y < focus_.y + focus_.height;
+ 	}
+ 
++	void updateFocusWindow();
++
+ 	using statsProcessFn = void (SwStatsCpu::*)(const uint8_t *src[], SwIspStats &stats);
+ 	using processFrameFn = void (SwStatsCpu::*)(MappedFrameBuffer &in);
+ 
+@@ -125,6 +129,9 @@ private:
+ 	unsigned int ySkipMask_;
+ 
+ 	Rectangle window_;
++	Rectangle focus_;
++	Rectangle focusRequested_;
++	std::mutex focusMutex_;
+ 
+ 	Size patternSize_;
+ 
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index 6b58dd5..2fce6ef 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -401,9 +401,11 @@ void CameraCapabilities::computeHwLevel(
+ }
+ 
+ int CameraCapabilities::initialize(std::shared_ptr<Camera> camera,
+-				   int orientation, int facing)
++				   int orientation, int facing,
++				   const Size &maxResolution)
+ {
+ 	camera_ = camera;
++	maxResolution_ = maxResolution;
+ 	orientation_ = orientation;
+ 	facing_ = facing;
+ 	rawStreamAvailable_ = false;
+@@ -497,6 +499,21 @@ int CameraCapabilities::initializeStreamConfigurations()
+ 	}
+ 	StreamConfiguration &cfg = cameraConfig->at(0);
+ 
++	/*
++	 * A configured limit (a binned sensor mode, for a software ISP that
++	 * can't keep up with the full resolution) as the camera adjusts it.
++	 */
++	if (!maxResolution_.isNull() &&
++	    (cfg.size.width > maxResolution_.width ||
++	     cfg.size.height > maxResolution_.height)) {
++		cfg.size = maxResolution_;
++		if (cameraConfig->validate() == CameraConfiguration::Invalid) {
++			LOG(HAL, Error) << "Invalid max-resolution " << maxResolution_;
++			return -EINVAL;
++		}
++		LOG(HAL, Info) << "Resolution limited to " << cfg.size;
++	}
++
+ 	/*
+ 	 * \todo JPEG - Adjust the maximum available resolution by taking the
+ 	 * JPEG encoder requirements into account (alignment and aspect ratio).
+@@ -965,6 +982,12 @@ int CameraCapabilities::initializeStaticMetadata()
+ 	std::vector<uint8_t> availableAfModes = {
+ 		ANDROID_CONTROL_AF_MODE_OFF,
+ 	};
++	/* the lens controlled by the camera's own auto focus */
++	if (controlsInfo.count(&controls::AfMode)) {
++		availableAfModes.push_back(ANDROID_CONTROL_AF_MODE_AUTO);
++		availableAfModes.push_back(ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO);
++		availableAfModes.push_back(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
++	}
+ 	staticMetadata_->addEntry(ANDROID_CONTROL_AF_AVAILABLE_MODES,
+ 				  availableAfModes);
+ 
+@@ -996,9 +1019,14 @@ int CameraCapabilities::initializeStaticMetadata()
+ 	staticMetadata_->addEntry(ANDROID_CONTROL_AWB_AVAILABLE_MODES,
+ 				  availableAwbModes);
+ 
++	/* AE, AWB, AF */
+ 	std::vector<int32_t> availableMaxRegions = {
+-		0, 0, 0,
++		0, 0, controlsInfo.count(&controls::AfWindows) ? 1 : 0,
+ 	};
++	if (availableMaxRegions[2]) {
++		availableRequestKeys_.insert(ANDROID_CONTROL_AF_REGIONS);
++		availableResultKeys_.insert(ANDROID_CONTROL_AF_REGIONS);
++	}
+ 	staticMetadata_->addEntry(ANDROID_CONTROL_MAX_REGIONS,
+ 				  availableMaxRegions);
+ 
+@@ -1284,7 +1312,12 @@ int CameraCapabilities::initializeStaticMetadata()
+ 	staticMetadata_->addEntry(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE,
+ 				  hypeFocalDistance);
+ 
+-	float minFocusDistance = 0;
++	/*
++	 * A lens moved by the camera's auto focus: an uncalibrated focuser
++	 * reaching about 10 cm (0 would mean a fixed focus lens to Android,
++	 * the camera API1 shim then offers no focus modes).
++	 */
++	float minFocusDistance = controlsInfo.count(&controls::AfMode) ? 10.0f : 0.0f;
+ 	staticMetadata_->addEntry(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE,
+ 				  minFocusDistance);
+ 
+@@ -1567,7 +1600,9 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplatePreview() con
+ 	requestTemplate->addEntry(ANDROID_CONTROL_AE_ANTIBANDING_MODE,
+ 				  aeAntibandingMode);
+ 
+-	uint8_t afMode = ANDROID_CONTROL_AF_MODE_OFF;
++	uint8_t afMode = camera_->controls().count(&controls::AfMode)
++		? ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE
++		: ANDROID_CONTROL_AF_MODE_OFF;
+ 	requestTemplate->addEntry(ANDROID_CONTROL_AF_MODE, afMode);
+ 
+ 	uint8_t afTrigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;
+@@ -1641,5 +1676,10 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplateVideo() const
+ 	previewTemplate->updateEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
+ 				     entry.data.i32 + 2, 2);
+ 
++	if (camera_->controls().count(&controls::AfMode)) {
++		uint8_t afMode = ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO;
++		previewTemplate->updateEntry(ANDROID_CONTROL_AF_MODE, afMode);
++	}
++
+ 	return previewTemplate;
+ }
+diff --git a/src/android/camera_capabilities.h b/src/android/camera_capabilities.h
+index 56ac1ef..be461db 100644
+--- a/src/android/camera_capabilities.h
++++ b/src/android/camera_capabilities.h
+@@ -26,7 +26,8 @@ public:
+ 	CameraCapabilities() = default;
+ 
+ 	int initialize(std::shared_ptr<libcamera::Camera> camera,
+-		       int orientation, int facing);
++		       int orientation, int facing,
++		       const libcamera::Size &maxResolution = {});
+ 
+ 	CameraMetadata *staticMetadata() const { return staticMetadata_.get(); }
+ 	libcamera::PixelFormat toPixelFormat(int format) const;
+@@ -82,5 +83,6 @@ private:
+ 
+ 	std::set<int32_t> availableCharacteristicsKeys_;
+ 	std::set<int32_t> availableRequestKeys_;
++	libcamera::Size maxResolution_;
+ 	std::set<int32_t> availableResultKeys_;
+ };
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index 80ff248..be8650c 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -23,6 +23,7 @@
+ #include <libcamera/fence.h>
+ #include <libcamera/formats.h>
+ #include <libcamera/geometry.h>
++#include <libcamera/orientation.h>
+ #include <libcamera/property_ids.h>
+ 
+ #include "system/graphics.h"
+@@ -360,11 +361,18 @@ int CameraDevice::initialize(const CameraConfigData *cameraConfigData)
+ 	const auto &rotation = properties.get(properties::Rotation);
+ 	if (rotation) {
+ 		orientation_ = (360 - *rotation) % 360;
++		/*
++		 * The configuration file wins: the kernel's rotation is what
++		 * Linux applications need, which isn't always what Android
++		 * shows upright.
++		 */
+ 		if (cameraConfigData && cameraConfigData->rotation != -1 &&
+ 		    orientation_ != cameraConfigData->rotation) {
+ 			LOG(HAL, Warning)
+-				<< "Camera orientation does not match"
+-				<< " configuration file. Using " << orientation_;
++				<< "Camera orientation " << orientation_
++				<< " overridden by the configuration file: "
++				<< cameraConfigData->rotation;
++			orientation_ = cameraConfigData->rotation;
+ 		}
+ 	} else if (cameraConfigData) {
+ 		if (cameraConfigData->rotation == -1) {
+@@ -377,7 +385,9 @@ int CameraDevice::initialize(const CameraConfigData *cameraConfigData)
+ 		orientation_ = 0;
+ 	}
+ 
+-	return capabilities_.initialize(camera_, orientation_, facing_);
++	return capabilities_.initialize(camera_, orientation_, facing_,
++					cameraConfigData ? cameraConfigData->maxResolution
++							 : Size());
+ }
+ 
+ /*
+@@ -522,6 +532,14 @@ const camera_metadata_t *CameraDevice::constructDefaultRequestSettings(int type)
+  * Inspect the stream_list to produce a list of StreamConfiguration to
+  * be use to configure the Camera.
+  */
++Orientation CameraDevice::nativeOrientation() const
++{
++	const auto rotation = camera_->properties().get(properties::Rotation);
++	bool ok;
++	Orientation o = orientationFromRotation(rotation.value_or(0), &ok);
++	return ok ? o : Orientation::Rotate0;
++}
++
+ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ {
+ 	/* Before any configuration attempt, stop the camera. */
+@@ -542,6 +560,12 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 	 * for each camera3_stream to add to it.
+ 	 */
+ 	std::unique_ptr<CameraConfiguration> config = camera_->generateConfiguration();
++	/*
++	 * Android wants the frames as the sensor reads them out (the framework
++	 * applies ANDROID_SENSOR_ORIENTATION): ask for the orientation that
++	 * needs no transform, pipelines that can't rotate would adjust Rotate0.
++	 */
++	config->orientation = nativeOrientation();
+ 	if (!config) {
+ 		LOG(HAL, Error) << "Failed to generate camera configuration";
+ 		return -EINVAL;
+@@ -641,6 +665,55 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 		streamConfigs.push_back(std::move(streamConfig));
+ 	}
+ 
++	/*
++	 * A camera that can't produce the requested streams together (the
++	 * simple pipeline with the software ISP has one processed stream) gets
++	 * the other NV12 streams by downscaling the largest one in software.
++	 */
++	bool fits = true;
++	if (streamConfigs.size() > 1) {
++		std::unique_ptr<CameraConfiguration> probe =
++			camera_->generateConfiguration();
++		probe->orientation = config->orientation;
++		for (const auto &cfg : streamConfigs)
++			probe->addConfiguration(cfg.config);
++		fits = probe->validate() == CameraConfiguration::Valid;
++	}
++	if (!fits) {
++		size_t big = 0;
++		for (size_t i = 1; i < streamConfigs.size(); ++i) {
++			const Size &a = streamConfigs[i].config.size;
++			const Size &b = streamConfigs[big].config.size;
++			if (a.width * a.height > b.width * b.height)
++				big = i;
++		}
++
++		std::vector<Camera3StreamConfig> merged;
++		Camera3StreamConfig &source = streamConfigs[big];
++		for (size_t i = 0; i < streamConfigs.size(); ++i) {
++			Camera3StreamConfig &cfg = streamConfigs[i];
++			if (i == big)
++				continue;
++			if (cfg.config.pixelFormat != formats::NV12 ||
++			    source.config.pixelFormat != formats::NV12 ||
++			    cfg.config.size.width > source.config.size.width ||
++			    cfg.config.size.height > source.config.size.height) {
++				merged.push_back(std::move(cfg));
++				continue;
++			}
++
++			LOG(HAL, Info) << "Stream " << cfg.config.size
++				       << " scaled from " << source.config.size;
++			source.streams[0].stream->usage |= GRALLOC_USAGE_SW_READ_OFTEN;
++			for (auto &st : cfg.streams) {
++				st.stream->usage |= GRALLOC_USAGE_SW_WRITE_OFTEN;
++				source.streams.push_back({ st.stream, CameraStream::Type::Mapped });
++			}
++		}
++		merged.insert(merged.begin(), std::move(source));
++		streamConfigs = std::move(merged);
++	}
++
+ 	/* Now handle the MJPEG streams, adding a new stream if required. */
+ 	if (jpegStream) {
+ 		CameraStream::Type type;
+@@ -732,7 +805,9 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 	case CameraConfiguration::Valid:
+ 		break;
+ 	case CameraConfiguration::Adjusted:
+-		LOG(HAL, Info) << "Camera configuration adjusted";
++		LOG(HAL, Info) << "Camera configuration adjusted (orientation "
++			       << nativeOrientation() << " -> "
++			       << config->orientation << ")";
+ 
+ 		for (const StreamConfiguration &cfg : *config)
+ 			LOG(HAL, Info) << " - " << cfg.toString();
+@@ -806,7 +881,75 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
+ 	/* Translate the Android request settings to libcamera controls. */
+ 	ControlList &controls = descriptor->request_->controls();
+ 	camera_metadata_ro_entry_t entry;
+-	if (settings.getEntry(ANDROID_SCALER_CROP_REGION, &entry)) {
++	const ControlInfoMap &controlsInfo = camera_->controls();
++
++	/*
++	 * Auto focus: AUTO focuses on a trigger and keeps the lens there,
++	 * the continuous modes are locked by a trigger until it is cancelled
++	 * (the camera's AUTO mode, which leaves the lens where it is).
++	 */
++	if (controlsInfo.count(&controls::AfMode)) {
++		uint8_t mode = afMode_;
++		if (settings.getEntry(ANDROID_CONTROL_AF_MODE, &entry))
++			mode = entry.data.u8[0];
++		uint8_t trigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;
++		if (settings.getEntry(ANDROID_CONTROL_AF_TRIGGER, &entry))
++			trigger = entry.data.u8[0];
++
++		const bool continuous =
++			mode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO ||
++			mode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
++		if (mode != afMode_)
++			afLocked_ = false;
++		afMode_ = mode;
++		if (trigger == ANDROID_CONTROL_AF_TRIGGER_START && continuous)
++			afLocked_ = true;
++		else if (trigger == ANDROID_CONTROL_AF_TRIGGER_CANCEL)
++			afLocked_ = false;
++		descriptor->afLocked_ = afLocked_;
++
++		int32_t afMode;
++		switch (mode) {
++		case ANDROID_CONTROL_AF_MODE_AUTO:
++		case ANDROID_CONTROL_AF_MODE_MACRO:
++			afMode = controls::AfModeAuto;
++			if (trigger == ANDROID_CONTROL_AF_TRIGGER_START)
++				controls.set(controls::AfTrigger,
++					     controls::AfTriggerStart);
++			else if (trigger == ANDROID_CONTROL_AF_TRIGGER_CANCEL)
++				controls.set(controls::AfTrigger,
++					     controls::AfTriggerCancel);
++			break;
++		case ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO:
++		case ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE:
++			afMode = afLocked_ ? controls::AfModeAuto
++					   : controls::AfModeContinuous;
++			break;
++		default:
++			afMode = controls::AfModeManual;
++			break;
++		}
++		controls.set(controls::AfMode, afMode);
++	}
++
++	/* The first AF region with a weight, in active array coordinates */
++	if (controlsInfo.count(&controls::AfWindows) &&
++	    settings.getEntry(ANDROID_CONTROL_AF_REGIONS, &entry)) {
++		const int32_t *d = entry.data.i32;
++		if (entry.count >= 5 && d[4] > 0 && d[2] > d[0] && d[3] > d[1]) {
++			const Rectangle window(d[0], d[1],
++					       static_cast<unsigned int>(d[2] - d[0]),
++					       static_cast<unsigned int>(d[3] - d[1]));
++			controls.set(controls::AfMetering, controls::AfMeteringWindows);
++			controls.set(controls::AfWindows,
++				     Span<const Rectangle>(&window, 1));
++		} else {
++			controls.set(controls::AfMetering, controls::AfMeteringAuto);
++		}
++	}
++
++	if (controlsInfo.count(&controls::ScalerCrop) &&
++	    settings.getEntry(ANDROID_SCALER_CROP_REGION, &entry)) {
+ 		const int32_t *data = entry.data.i32;
+ 		Rectangle cropRegion{ data[0], data[1],
+ 				      static_cast<unsigned int>(data[2]),
+@@ -814,7 +957,8 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
+ 		controls.set(controls::ScalerCrop, cropRegion);
+ 	}
+ 
+-	if (settings.getEntry(ANDROID_STATISTICS_FACE_DETECT_MODE, &entry)) {
++	if (controlsInfo.count(&controls::draft::FaceDetectMode) &&
++	    settings.getEntry(ANDROID_STATISTICS_FACE_DETECT_MODE, &entry)) {
+ 		const uint8_t *data = entry.data.u8;
+ 		controls.set(controls::draft::FaceDetectMode, data[0]);
+ 	}
+@@ -1491,14 +1635,51 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
+ 	value = ANDROID_CONTROL_AE_STATE_CONVERGED;
+ 	resultMetadata->addEntry(ANDROID_CONTROL_AE_STATE, value);
+ 
+-	value = ANDROID_CONTROL_AF_MODE_OFF;
+-	resultMetadata->addEntry(ANDROID_CONTROL_AF_MODE, value);
+-
+-	value = ANDROID_CONTROL_AF_STATE_INACTIVE;
+-	resultMetadata->addEntry(ANDROID_CONTROL_AF_STATE, value);
+-
+-	value = ANDROID_CONTROL_AF_TRIGGER_IDLE;
+-	resultMetadata->addEntry(ANDROID_CONTROL_AF_TRIGGER, value);
++	/* Auto focus, see processControls() */
++	uint8_t afMode = ANDROID_CONTROL_AF_MODE_OFF;
++	uint8_t afTrigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;
++	if (camera_->controls().count(&controls::AfMode)) {
++		if (settings.getEntry(ANDROID_CONTROL_AF_MODE, &entry))
++			afMode = entry.data.u8[0];
++		if (settings.getEntry(ANDROID_CONTROL_AF_TRIGGER, &entry))
++			afTrigger = entry.data.u8[0];
++	}
++	const int32_t lcAfState =
++		metadata.get(controls::AfState).value_or(controls::AfStateIdle);
++	uint8_t afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
++	switch (afMode) {
++	case ANDROID_CONTROL_AF_MODE_AUTO:
++	case ANDROID_CONTROL_AF_MODE_MACRO:
++		if (lcAfState == controls::AfStateScanning)
++			afState = ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN;
++		else if (lcAfState == controls::AfStateFocused)
++			afState = ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
++		else if (lcAfState == controls::AfStateFailed)
++			afState = ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
++		break;
++	case ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO:
++	case ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE:
++		if (lcAfState == controls::AfStateScanning)
++			afState = ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
++		else if (descriptor.afLocked_)
++			afState = lcAfState == controls::AfStateFocused
++				? ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED
++				: ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
++		else if (lcAfState == controls::AfStateFocused)
++			afState = ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED;
++		else if (lcAfState == controls::AfStateFailed)
++			afState = ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED;
++		break;
++	default:
++		break;
++	}
++	resultMetadata->addEntry(ANDROID_CONTROL_AF_MODE, afMode);
++	resultMetadata->addEntry(ANDROID_CONTROL_AF_STATE, afState);
++	resultMetadata->addEntry(ANDROID_CONTROL_AF_TRIGGER, afTrigger);
++	if (settings.getEntry(ANDROID_CONTROL_AF_REGIONS, &entry))
++		resultMetadata->addEntry(ANDROID_CONTROL_AF_REGIONS,
++					 Span<const int32_t>(entry.data.i32,
++							     entry.count));
+ 
+ 	value = ANDROID_CONTROL_AWB_MODE_AUTO;
+ 	resultMetadata->addEntry(ANDROID_CONTROL_AWB_MODE, value);
+diff --git a/src/android/camera_device.h b/src/android/camera_device.h
+index 194ca30..9cb7ca2 100644
+--- a/src/android/camera_device.h
++++ b/src/android/camera_device.h
+@@ -83,6 +83,7 @@ private:
+ 	};
+ 
+ 	void stop() LIBCAMERA_TSA_EXCLUDES(stateMutex_);
++	libcamera::Orientation nativeOrientation() const;
+ 
+ 	std::unique_ptr<HALFrameBuffer>
+ 	createFrameBuffer(const buffer_handle_t camera3buffer,
+@@ -128,4 +129,8 @@ private:
+ 	int orientation_;
+ 
+ 	CameraMetadata lastSettings_;
++
++	/* Android auto focus mode and the lock of the continuous modes */
++	uint8_t afMode_ = 0;
++	bool afLocked_ = false;
+ };
+diff --git a/src/android/camera_hal_config.cpp b/src/android/camera_hal_config.cpp
+index 3631cb7..1dd1fa4 100644
+--- a/src/android/camera_hal_config.cpp
++++ b/src/android/camera_hal_config.cpp
+@@ -7,10 +7,12 @@
+ #include "camera_hal_config.h"
+ 
+ #include <stdlib.h>
++#include <stdio.h>
+ #include <string>
+ 
+ #include <libcamera/base/file.h>
+ #include <libcamera/base/log.h>
++#include <libcamera/base/utils.h>
+ 
+ #include "libcamera/internal/yaml_parser.h"
+ 
+@@ -33,6 +35,7 @@ private:
+ 	int parseCameraConfigData(const std::string &cameraId, const ValueNode &);
+ 	int parseLocation(const ValueNode &, CameraConfigData &cameraConfigData);
+ 	int parseRotation(const ValueNode &, CameraConfigData &cameraConfigData);
++	int parseMaxResolution(const ValueNode &, CameraConfigData &cameraConfigData);
+ 
+ 	std::map<std::string, CameraConfigData> *cameras_;
+ };
+@@ -106,6 +109,10 @@ int CameraHalConfig::Private::parseCameraConfigData(const std::string &cameraId,
+ 	if (parseRotation(cameraObject, cameraConfigData))
+ 		return -EINVAL;
+ 
++	/* Parse the optional property "max-resolution" */
++	if (parseMaxResolution(cameraObject, cameraConfigData))
++		return -EINVAL;
++
+ 	return 0;
+ }
+ 
+@@ -127,6 +134,26 @@ int CameraHalConfig::Private::parseLocation(const ValueNode &cameraObject,
+ 	return 0;
+ }
+ 
++int CameraHalConfig::Private::parseMaxResolution(const ValueNode &cameraObject,
++						 CameraConfigData &cameraConfigData)
++{
++	if (!cameraObject.contains("max-resolution"))
++		return 0;
++
++	/* WIDTHxHEIGHT */
++	const std::string value = cameraObject["max-resolution"].get<std::string>("");
++	unsigned int width, height;
++	char x;
++	if (sscanf(value.c_str(), "%u%c%u", &width, &x, &height) != 3 ||
++	    x != 'x' || !width || !height) {
++		LOG(HALConfig, Error) << "Invalid max-resolution " << value;
++		return -EINVAL;
++	}
++	cameraConfigData.maxResolution = Size(width, height);
++
++	return 0;
++}
++
+ int CameraHalConfig::Private::parseRotation(const ValueNode &cameraObject,
+ 					    CameraConfigData &cameraConfigData)
+ {
+@@ -159,7 +186,9 @@ CameraHalConfig::CameraHalConfig()
+  */
+ int CameraHalConfig::parseConfigurationFile()
+ {
+-	std::string filePath = LIBCAMERA_SYSCONF_DIR "/camera_hal.yaml";
++	/* LIBCAMERA_HAL_CONFIG overrides the file, for tests */
++	const char *env = utils::secure_getenv("LIBCAMERA_HAL_CONFIG");
++	std::string filePath = env ? env : LIBCAMERA_SYSCONF_DIR "/camera_hal.yaml";
+ 
+ 	File file(filePath);
+ 	if (!file.exists()) {
+diff --git a/src/android/camera_hal_config.h b/src/android/camera_hal_config.h
+index a4bedb6..347a603 100644
+--- a/src/android/camera_hal_config.h
++++ b/src/android/camera_hal_config.h
+@@ -10,11 +10,15 @@
+ #include <map>
+ #include <string>
+ 
++#include <libcamera/geometry.h>
++
+ #include <libcamera/base/class.h>
+ 
+ struct CameraConfigData {
+ 	int facing = -1;
+ 	int rotation = -1;
++	/* the largest stream size offered, none for the camera's maximum */
++	libcamera::Size maxResolution;
+ };
+ 
+ class CameraHalConfig final : public libcamera::Extensible
+diff --git a/src/android/camera_request.h b/src/android/camera_request.h
+index 5b47918..5d16a0f 100644
+--- a/src/android/camera_request.h
++++ b/src/android/camera_request.h
+@@ -79,6 +79,9 @@ public:
+ 	bool complete_ = false;
+ 	Status status_ = Status::Success;
+ 
++	/* continuous auto focus locked by a trigger at this request */
++	bool afLocked_ = false;
++
+ private:
+ 	LIBCAMERA_DISABLE_COPY(Camera3RequestDescriptor)
+ };
+diff --git a/src/android/camera_stream.cpp b/src/android/camera_stream.cpp
+index 7da01dc..396e13d 100644
+--- a/src/android/camera_stream.cpp
++++ b/src/android/camera_stream.cpp
+@@ -182,9 +182,17 @@ int CameraStream::process(Camera3RequestDescriptor::StreamBuffer *streamBuffer)
+ 		streamBuffer->fence.reset();
+ 	}
+ 
++	/*
++	 * A YUV stream scaled from the source has its own size; JPEG blobs are
++	 * mapped with the source's layout.
++	 */
+ 	const StreamConfiguration &output = configuration();
++	Size dstSize = output.size;
++	if (cameraDevice_->capabilities()->toPixelFormat(camera3Stream_->format) ==
++	    formats::NV12)
++		dstSize = Size(camera3Stream_->width, camera3Stream_->height);
+ 	streamBuffer->dstBuffer = std::make_unique<CameraBuffer>(
+-		*streamBuffer->camera3Buffer, output.pixelFormat, output.size,
++		*streamBuffer->camera3Buffer, output.pixelFormat, dstSize,
+ 		PROT_READ | PROT_WRITE);
+ 	if (!streamBuffer->dstBuffer->isValid()) {
+ 		LOG(HAL, Error) << "Failed to create destination buffer";
+diff --git a/src/android/mm/generic_camera_buffer.cpp b/src/android/mm/generic_camera_buffer.cpp
+index 0ffcb44..2a264ee 100644
+--- a/src/android/mm/generic_camera_buffer.cpp
++++ b/src/android/mm/generic_camera_buffer.cpp
+@@ -7,7 +7,9 @@
+ 
+ #include "../camera_buffer.h"
+ 
++#include <algorithm>
+ #include <sys/mman.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
+ #include <libcamera/base/log.h>
+@@ -75,17 +77,37 @@ CameraBuffer::Private::Private([[maybe_unused]] CameraBuffer *cameraBuffer,
+ 	 * now that the buffer is backed by a single dmabuf, with planes being
+ 	 * stored contiguously.
+ 	 */
+-	for (int i = 0; i < camera3Buffer->numFds; i++) {
+-		if (camera3Buffer->data[i] == -1 || camera3Buffer->data[i] == fd_)
++	/*
++	 * Only the first fds are the planes' (minigbm adds a metadata fd after
++	 * them), and once the handle has crossed binder each plane has its own
++	 * fd: compare the dmabufs they refer to, not the fd numbers.
++	 */
++	const int numFds = std::min<int>(camera3Buffer->numFds, info.numPlanes());
++	struct stat st0 = {};
++	for (int i = 0; i < numFds; i++) {
++		const int fd = camera3Buffer->data[i];
++		struct stat st;
++
++		if (fd == -1 || fd == fd_)
+ 			continue;
+ 
+-		if (fd_ != -1) {
++		if (fstat(fd, &st)) {
++			error_ = -errno;
++			LOG(HAL, Error) << "Invalid file descriptor";
++			return;
++		}
++
++		if (fd_ == -1) {
++			fd_ = fd;
++			st0 = st;
++			continue;
++		}
++
++		if (st.st_dev != st0.st_dev || st.st_ino != st0.st_ino) {
+ 			error_ = -EINVAL;
+ 			LOG(HAL, Error) << "Discontiguous planes are not supported";
+ 			return;
+ 		}
+-
+-		fd_ = camera3Buffer->data[i];
+ 	}
+ 
+ 	if (fd_ == -1) {
+@@ -104,11 +126,18 @@ CameraBuffer::Private::Private([[maybe_unused]] CameraBuffer *cameraBuffer,
+ 	const unsigned int numPlanes = info.numPlanes();
+ 	planeInfo_.resize(numPlanes);
+ 
++	/*
++	 * minigbm lays YUV buffers out with rows of a multiple of 64 bytes, as
++	 * the software ISP writes them.
++	 */
++	const unsigned int align =
++		info.colourEncoding == PixelFormatInfo::ColourEncodingYUV ? 64u : 1u;
++
+ 	unsigned int offset = 0;
+ 	for (unsigned int i = 0; i < numPlanes; ++i) {
+-		const unsigned int planeSize = info.planeSize(size, i);
++		const unsigned int planeSize = info.planeSize(size, i, align);
+ 
+-		planeInfo_[i].stride = info.stride(size.width, i, 1u);
++		planeInfo_[i].stride = info.stride(size.width, i, align);
+ 		planeInfo_[i].offset = offset;
+ 		planeInfo_[i].size = planeSize;
+ 
+diff --git a/src/android/yuv/post_processor_yuv.cpp b/src/android/yuv/post_processor_yuv.cpp
+index c998807..69758e3 100644
+--- a/src/android/yuv/post_processor_yuv.cpp
++++ b/src/android/yuv/post_processor_yuv.cpp
+@@ -72,9 +72,9 @@ void PostProcessorYuv::process(Camera3RequestDescriptor::StreamBuffer *streamBuf
+ 				    sourceStride_[1],
+ 				    sourceSize_.width, sourceSize_.height,
+ 				    destination->plane(0).data(),
+-				    destinationStride_[0],
++				    destination->stride(0),
+ 				    destination->plane(1).data(),
+-				    destinationStride_[1],
++				    destination->stride(1),
+ 				    destinationSize_.width,
+ 				    destinationSize_.height,
+ 				    libyuv::FilterMode::kFilterBilinear);
+diff --git a/src/ipa/simple/algorithms/af.cpp b/src/ipa/simple/algorithms/af.cpp
+index 90150e7..f91677c 100644
+--- a/src/ipa/simple/algorithms/af.cpp
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -38,6 +38,11 @@ int Af::init(IPAContext &context, const ValueNode &tuningData)
+ 		ControlInfo(controls::AfModeValues,
+ 			    ControlValue(static_cast<int32_t>(controls::AfModeContinuous)));
+ 	context.ctrlMap[&controls::AfTrigger] = ControlInfo(controls::AfTriggerValues);
++	/* the soft ISP takes the focus measure in the first window */
++	context.ctrlMap[&controls::AfMetering] = ControlInfo(controls::AfMeteringValues);
++	context.ctrlMap[&controls::AfWindows] =
++		ControlInfo(Rectangle(0, 0, 0, 0), Rectangle(0, 0, 65535, 65535),
++			    Rectangle(0, 0, 0, 0));
+ 
+ 	return 0;
+ }
+@@ -84,7 +89,46 @@ void Af::queueRequest(IPAContext &context,
+ 			state_ = State::Idle;
+ 			afState_ = controls::AfStateIdle;
+ 		} else if (mode_ == controls::AfModeContinuous) {
+-			startScan(context);
++			/*
++			 * Focused already (an auto focus, as Android's tap to
++			 * focus before it goes back to continuous): keep the
++			 * lens and watch for the scene to change, a sweep
++			 * would pull the focus away from what was tapped.
++			 */
++			if (afState_ == controls::AfStateFocused &&
++			    (state_ == State::Idle || state_ == State::Focused)) {
++				state_ = State::Focused;
++				haveReference_ = false;
++				changedCount_ = 0;
++				stableCount_ = 0;
++				/* the focus window may change with the mode */
++				watchSkip_ = 6;
++			} else {
++				startScan(context);
++			}
++		}
++	}
++
++	/*
++	 * Another focus window measures another part of the picture: a new
++	 * reference, not a scene change. Frames already in flight were
++	 * measured in the old window.
++	 */
++	const auto &windows = controls.get(controls::AfWindows);
++	const auto &metering = controls.get(controls::AfMetering);
++	if (windows || metering) {
++		Rectangle window;
++		if (windows && !windows->empty() &&
++		    metering.value_or(controls::AfMeteringWindows) == controls::AfMeteringWindows)
++			window = (*windows)[0];
++		if (window != window_) {
++			window_ = window;
++			if (state_ == State::Focused) {
++				haveReference_ = false;
++				changedCount_ = 0;
++				stableCount_ = 0;
++				watchSkip_ = 6;
++			}
+ 		}
+ 	}
+ 
+@@ -250,6 +294,11 @@ void Af::finishScan(IPAContext &context)
+ 
+ void Af::watch(double focus)
+ {
++	if (watchSkip_) {
++		watchSkip_--;
++		return;
++	}
++
+ 	/* The first value after the lens settled at the peak is the reference */
+ 	if (!haveReference_) {
+ 		reference_ = focus;
+diff --git a/src/ipa/simple/algorithms/af.h b/src/ipa/simple/algorithms/af.h
+index 2c99fa5..4008348 100644
+--- a/src/ipa/simple/algorithms/af.h
++++ b/src/ipa/simple/algorithms/af.h
+@@ -7,6 +7,8 @@
+ 
+ #include <vector>
+ 
++#include <libcamera/geometry.h>
++
+ #include "algorithm.h"
+ 
+ namespace libcamera {
+@@ -70,6 +72,8 @@ private:
+ 	double noise_ = 0.0;
+ 	bool haveReference_ = false;
+ 	double reference_ = 0.0;
++	unsigned int watchSkip_ = 0;
++	Rectangle window_;
+ 	double previous_ = 0.0;
+ 	unsigned int changedCount_ = 0;
+ 	unsigned int stableCount_ = 0;
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index 5156dca..95dcacf 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -178,6 +178,19 @@ int IPASoftSimple::init(const IPASettings &settings,
+ 	}
+ 
+ 	ControlInfoMap::Map ctrlMap = context_.ctrlMap;
++
++	/*
++	 * Frame duration limits from the sensor's line and frame lengths, in
++	 * microseconds (the Android camera HAL needs them).
++	 */
++	if (sensorInfo.pixelRate && sensorInfo.minLineLength && sensorInfo.minFrameLength) {
++		const double lineUs = sensorInfo.minLineLength * 1e6 / sensorInfo.pixelRate;
++		const int64_t minUs = static_cast<int64_t>(lineUs * sensorInfo.minFrameLength);
++		const int64_t maxUs = static_cast<int64_t>(lineUs *
++			std::max(sensorInfo.maxFrameLength, sensorInfo.minFrameLength));
++		ctrlMap[&controls::FrameDurationLimits] = ControlInfo(minUs, maxUs, minUs);
++	}
++
+ 	*ipaControls = ControlInfoMap(std::move(ctrlMap), controls::controls);
+ 
+ 	/*
+diff --git a/src/libcamera/base/thread.cpp b/src/libcamera/base/thread.cpp
+index bcb25ba..072c370 100644
+--- a/src/libcamera/base/thread.cpp
++++ b/src/libcamera/base/thread.cpp
+@@ -290,6 +290,12 @@ void Thread::startThread()
+ 
+ 	data_->tid_ = syscall(SYS_gettid);
+ 	currentThreadData = data_.get();
++#ifdef __ANDROID__
++	{
++		MutexLocker locker(data_->mutex_);
++		setThreadAffinityInternal();
++	}
++#endif
+ 
+ 	if (!name_.empty())
+ 		pthread_setname_np(pthread_self(), name_.substr(0, 15).c_str());
+@@ -462,7 +468,13 @@ void Thread::setThreadAffinityInternal()
+ 		return;
+ 
+ 	const cpu_set_t &cpuset = data_->cpuset_.value();
++#ifdef __ANDROID__
++	/* no pthread_setaffinity_np in bionic: by thread ID, once known */
++	if (data_->tid_)
++		sched_setaffinity(data_->tid_, sizeof(cpuset), &cpuset);
++#else
+ 	pthread_setaffinity_np(thread_.native_handle(), sizeof(cpuset), &cpuset);
++#endif
+ }
+ 
+ /**
+diff --git a/src/libcamera/ipa_manager.cpp b/src/libcamera/ipa_manager.cpp
+index 41918e4..449a5e9 100644
+--- a/src/libcamera/ipa_manager.cpp
++++ b/src/libcamera/ipa_manager.cpp
+@@ -289,7 +289,14 @@ IPAModule *IPAManager::module(PipelineHandler *pipe, uint32_t minVersion,
+ 
+ bool IPAManager::isSignatureValid([[maybe_unused]] IPAModule *ipa) const
+ {
+-#if HAVE_IPA_PUBKEY
++#if defined(__ANDROID__)
++	/*
++	 * No crypto library to check signatures with. The modules come from the
++	 * vendor partition with libcamera itself: run them in the process unless
++	 * isolation is forced.
++	 */
++	return !forceIsolation_;
++#elif HAVE_IPA_PUBKEY
+ 	if (forceIsolation_) {
+ 		LOG(IPAManager, Debug)
+ 			<< "Isolation of IPA module " << ipa->path()
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index b720a72..78a75cb 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -40,6 +40,7 @@
+ #include "libcamera/internal/converter.h"
+ #include "libcamera/internal/delayed_controls.h"
+ #include "libcamera/internal/device_enumerator.h"
++#include "libcamera/internal/framebuffer.h"
+ #include "libcamera/internal/formats.h"
+ #include "libcamera/internal/global_configuration.h"
+ #include "libcamera/internal/media_device.h"
+@@ -914,9 +915,15 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 		if (conversionQueue_.empty())
+ 			return;
+ 
++		/*
++		 * Nothing was produced in the outputs: cancel them, the request
++		 * then fails instead of completing without a timestamp.
++		 */
+ 		const RequestOutputs &outputs = conversionQueue_.front();
+-		for (auto &[stream, buf] : outputs.outputs)
++		for (auto &[stream, buf] : outputs.outputs) {
++			buf->_d()->cancel();
+ 			pipe->completeBuffer(outputs.request, buf);
++		}
+ 		SimpleFrameInfo *info = frameInfo_.find(outputs.request->sequence());
+ 		if (info)
+ 			info->metadataRequired = false;
+@@ -1167,6 +1174,22 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 		status = Adjusted;
+ 	}
+ 
++	/* The software ISP produces one processed stream (plus the raw one). */
++	if (data_->swIsp_) {
++		bool processed = false;
++		for (auto it = config_.begin(); it != config_.end();) {
++			if (isRaw(*it)) {
++				++it;
++			} else if (!processed) {
++				processed = true;
++				++it;
++			} else {
++				it = config_.erase(it);
++				status = Adjusted;
++			}
++		}
++	}
++
+ 	/* Find the largest stream sizes. */
+ 	Size maxProcessedStreamSize;
+ 	Size maxRawStreamSize;
+@@ -1400,7 +1423,8 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 		else if (bufferCount > kNumBuffersMax)
+ 			cfg.bufferCount = kNumBuffersMax;
+ 
+-		if (cfg.bufferCount != bufferCount) {
++		/* like the color space, setting an unset count isn't adjusting */
++		if (bufferCount && cfg.bufferCount != bufferCount) {
+ 			LOG(SimplePipeline, Debug)
+ 				<< "Adjusting bufferCount from " << bufferCount
+ 				<< " to " << cfg.bufferCount;
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index 49382b4..febe59b 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -18,6 +18,10 @@
+ 
+ #include <linux/dma-buf.h>
+ 
++#if HAVE_SOFTISP_NV12
++#include <libyuv/convert_from_argb.h>
++#endif
++
+ #include <libcamera/base/thread.h>
+ 
+ #include <libcamera/formats.h>
+@@ -437,7 +441,11 @@ int DebayerCpu::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &conf
+ 						   formats::ARGB8888,
+ 						   formats::BGR888,
+ 						   formats::XBGR8888,
+-						   formats::ABGR8888 };
++						   formats::ABGR8888,
++#if HAVE_SOFTISP_NV12
++						   formats::NV12,
++#endif
++	};
+ 
+ 	if ((bayerFormat.bitDepth == 8 || bayerFormat.bitDepth == 10 || bayerFormat.bitDepth == 12) &&
+ 	    bayerFormat.packing == BayerFormat::Packing::None &&
+@@ -487,6 +495,13 @@ int DebayerCpu::getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &c
+ 		return 0;
+ 	}
+ 
++#if HAVE_SOFTISP_NV12
++	if (outputFormat == formats::NV12) {
++		config.bpp = 8;	/* of the luma plane */
++		return 0;
++	}
++#endif
++
+ 	LOG(Debayer, Info)
+ 		<< "Unsupported output format " << outputFormat.toString();
+ 	return -EINVAL;
+@@ -543,6 +558,7 @@ int DebayerCpu::setDebayerFunctions(PixelFormat inputFormat,
+ 	};
+ 
+ 	switch (outputFormat) {
++	case formats::NV12:
+ 	case formats::XRGB8888:
+ 	case formats::ARGB8888:
+ 		addAlphaByte = true;
+@@ -680,6 +696,17 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 		return -EINVAL;
+ 	}
+ 
++	nv12_ = outputCfg.pixelFormat == formats::NV12;
++	if (nv12_) {
++		/* the threads write XRGB8888 lines to rgbBuffer_ */
++		nv12Stride_ = outputConfig_.stride;
++		outputConfig_.stride = outputCfg.size.width * 4;
++		rgbBuffer_.resize(outputConfig_.stride * outputCfg.size.height);
++	} else {
++		rgbBuffer_.clear();
++		rgbBuffer_.shrink_to_fit();
++	}
++
+ 	int ret = setDebayerFunctions(inputCfg.pixelFormat,
+ 				      outputCfg.pixelFormat,
+ 				      ccmEnabled);
+@@ -781,6 +808,18 @@ DebayerCpu::strideAndFrameSize(const PixelFormat &outputFormat, const Size &size
+ 	if (getOutputConfig(outputFormat, config) != 0)
+ 		return std::make_tuple(0, 0);
+ 
++#if HAVE_SOFTISP_NV12
++	if (outputFormat == formats::NV12) {
++		/*
++		 * Two planes with the same stride. Android's gralloc (minigbm)
++		 * lays YUV buffers out with rows of a multiple of 64 bytes.
++		 */
++		unsigned int stride = (size.width + 63) & ~63;
++
++		return std::make_tuple(stride, stride * size.height * 3 / 2);
++	}
++#endif
++
+ 	/* round up to multiple of 8 for 64 bits alignment */
+ 	unsigned int stride = (size.width * config.bpp / 8 + 7) & ~7;
+ 
+@@ -1095,10 +1134,11 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	workPending_ = (1 << threads_.size()) - 1;
+ 	workPendingMutex_.unlock();
+ 
++	uint8_t *dst = nv12_ ? rgbBuffer_.data() : out.planes()[0].data();
+ 	for (auto &thread : threads_)
+ 		thread->invokeMethod(&DebayerCpuThread::process,
+ 				     ConnectionTypeQueued, frame,
+-				     in.planes()[0].data(), out.planes()[0].data());
++				     in.planes()[0].data(), dst);
+ 
+ 	{
+ 		MutexLocker locker(workPendingMutex_);
+@@ -1107,7 +1147,21 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 		});
+ 	}
+ 
+-	metadata.planes()[0].bytesused = out.planes()[0].size();
++#if HAVE_SOFTISP_NV12
++	if (nv12_) {
++		uint8_t *y = out.planes()[0].data();
++		uint8_t *uv = out.planes().size() > 1 ? out.planes()[1].data()
++						      : y + nv12Stride_ * window_.height;
++
++		/* libyuv's ARGB is XRGB8888 in DRM terms */
++		libyuv::ARGBToNV12(rgbBuffer_.data(), outputConfig_.stride,
++				   y, nv12Stride_, uv, nv12Stride_,
++				   window_.width, window_.height);
++	}
++#endif
++
++	for (unsigned int i = 0; i < out.planes().size(); i++)
++		metadata.planes()[i].bytesused = out.planes()[i].size();
+ 
+ 	dmaSyncers.clear();
+ 
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index 5281c65..d95b037 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -155,6 +155,10 @@ private:
+ 	debayerFn debayer3_;
+ 	Rectangle window_;
+ 	std::unique_ptr<SwStatsCpu> stats_;
++	/* NV12 output: the threads debayer to XRGB8888 in rgbBuffer_ first */
++	bool nv12_ = false;
++	unsigned int nv12Stride_ = 0;
++	std::vector<uint8_t> rgbBuffer_;
+ 	unsigned int xShift_; /* Offset of 0/1 applied to window_.x */
+ 
+ 	static constexpr unsigned int kMinThreads = 1;
+diff --git a/src/libcamera/software_isp/meson.build b/src/libcamera/software_isp/meson.build
+index 88a7d77..1ad7a03 100644
+--- a/src/libcamera/software_isp/meson.build
++++ b/src/libcamera/software_isp/meson.build
+@@ -39,3 +39,10 @@ if mesa_works
+         libglesv2,
+     ]
+ endif
++
++# NV12 output (converted from the debayered RGB with libyuv), which the
++# Android camera HAL needs for its preview, YUV and JPEG streams
++if libyuv_dep.found()
++    config_h.set('HAVE_SOFTISP_NV12', 1)
++    libcamera_deps += [libyuv_dep]
++endif
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index 7af37b0..b3dc352 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -19,11 +19,14 @@
+ #include <libcamera/base/thread.h>
+ #include <libcamera/base/utils.h>
+ 
++#include <libcamera/control_ids.h>
+ #include <libcamera/controls.h>
+ #include <libcamera/formats.h>
++#include <libcamera/property_ids.h>
+ #include <libcamera/stream.h>
+ 
+ #include "libcamera/internal/bayer_format.h"
++#include "libcamera/internal/camera_sensor.h"
+ #include "libcamera/internal/framebuffer.h"
+ #include "libcamera/internal/software_isp/debayer_params.h"
+ 
+@@ -99,6 +102,10 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 
+ 	const CameraManager &cm = *pipe->cameraManager();
+ 
++	const auto &areas = sensor->properties().get(properties::PixelArrayActiveAreas);
++	if (areas && !areas->empty())
++		activeArea_ = (*areas)[0];
++
+ 	auto stats = std::make_unique<SwStatsCpu>(cm);
+ 	if (!stats->isValid()) {
+ 		LOG(SoftwareIsp, Error) << "Failed to create SwStatsCpu object";
+@@ -129,8 +136,10 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 	}
+ 
+ #endif
+-	if (!debayer_)
++	if (!debayer_) {
++		swStats_ = stats.get();
+ 		debayer_ = std::make_unique<DebayerCpu>(std::move(stats), cm);
++	}
+ 
+ 	debayer_->inputBufferReady.connect(this, &SoftwareIsp::inputReady);
+ 	debayer_->outputBufferReady.connect(this, &SoftwareIsp::outputReady);
+@@ -297,6 +306,10 @@ int SoftwareIsp::configure(const StreamConfiguration &inputCfg,
+ 	if (ret < 0)
+ 		return ret;
+ 
++	inputSize_ = inputCfg.size;
++	if (swStats_)
++		swStats_->setFocusWindow({});
++
+ 	LOG(SoftwareIsp, Info)
+ 		<< "Input " << inputCfg.size
+ 		<< "-" << BayerFormat::fromPixelFormat(inputCfg.pixelFormat)
+@@ -332,6 +345,23 @@ int SoftwareIsp::exportBuffers(const Stream *stream, unsigned int count,
+  */
+ void SoftwareIsp::queueRequest(const uint32_t frame, const ControlList &controls)
+ {
++	/*
++	 * The focus measure is taken by the statistics: give them the AF
++	 * window, from active area coordinates to the input frame (the input
++	 * covers the whole active area, binned or not). No window, or a
++	 * metering mode other than windows, measures the centre.
++	 */
++	const auto &windows = controls.get(controls::AfWindows);
++	const auto &metering = controls.get(controls::AfMetering);
++	if (swStats_ && (windows || metering) && !activeArea_.isNull()) {
++		Rectangle w;
++		if (windows && !windows->empty() &&
++		    metering.value_or(controls::AfMeteringWindows) == controls::AfMeteringWindows)
++			w = (*windows)[0].transformedBetween(activeArea_,
++							     Rectangle(inputSize_));
++		swStats_->setFocusWindow(w);
++	}
++
+ 	ipa_->queueRequest(frame, controls);
+ }
+ 
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 6aa5f3a..23d857c 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -222,8 +222,8 @@ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
+ 		std::swap(src0, src1);
+ 
+ 	/* Focus measure over the centre half, on the averaged greens */
+-	const unsigned int fx0 = (window_.width / 4) & ~3u;
+-	const unsigned int fx1 = fx0 + window_.width / 2;
++	const unsigned int fx0 = (focus_.x - window_.x) & ~3u;
++	const unsigned int fx1 = fx0 + focus_.width;
+ 	const bool focusLine = stats.focusLine;
+ 	uint64_t sharpness = 0;
+ 	uint64_t noise = 0;
+@@ -277,8 +277,8 @@ void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats)
+ 		std::swap(src0, src1);
+ 
+ 	/* Focus measure over the centre half, on the averaged greens */
+-	const unsigned int fx0 = (window_.width / 4) & ~3u;
+-	const unsigned int fx1 = fx0 + window_.width / 2;
++	const unsigned int fx0 = (focus_.x - window_.x) & ~3u;
++	const unsigned int fx1 = fx0 + focus_.width;
+ 	const bool focusLine = stats.focusLine;
+ 	uint64_t sharpness = 0;
+ 	uint64_t noise = 0;
+@@ -466,6 +466,8 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 	if (window_.width == 0)
+ 		LOG(SwStatsCpu, Error) << "Calling startFrame() without setWindow()";
+ 
++	updateFocusWindow();
++
+ 	for (auto &s : stats_) {
+ 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		s.sumUnclipped_ = RGB<uint64_t>({ 0, 0, 0 });
+@@ -646,6 +648,43 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+  * corner will be no further from (0,0) (along either axis) than the original
+  * was.
+  */
++/**
++ * \brief Set the window of the focus measure
++ * \param[in] window The window in input frame coordinates, a null rectangle
++ * for the centre half of the statistics window
++ *
++ * May be called from any thread, it takes effect at the next frame.
++ */
++void SwStatsCpu::setFocusWindow(const Rectangle &window)
++{
++	std::lock_guard<std::mutex> lock(focusMutex_);
++	focusRequested_ = window;
++}
++
++void SwStatsCpu::updateFocusWindow()
++{
++	Rectangle requested;
++	{
++		std::lock_guard<std::mutex> lock(focusMutex_);
++		requested = focusRequested_;
++	}
++
++	Rectangle centre(window_.x + window_.width / 4,
++			 window_.y + window_.height / 4,
++			 window_.width / 2, window_.height / 2);
++	Rectangle focus = requested.isNull() ? centre : requested.boundedTo(window_);
++
++	/* whole 4 pixel blocks from the window's start, whole bayer lines */
++	int x = window_.x + ((focus.x - window_.x) & ~3);
++	unsigned int width = (focus.x + focus.width - x) & ~3u;
++	int y = focus.y & ~(patternSize_.height - 1);
++	unsigned int height = (focus.y + focus.height - y) & ~(patternSize_.height - 1);
++	if (width < 16 || height < 8)
++		focus_ = centre;
++	else
++		focus_ = Rectangle(x, y, width, height);
++}
++
+ void SwStatsCpu::setWindow(const Rectangle &window)
+ {
+ 	ASSERT(window.x >= 0 && window.y >= 0);

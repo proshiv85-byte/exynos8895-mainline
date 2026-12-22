@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: CC0-1.0
+# libcamera Android HAL: the cameras of the Exynos 8895 phones, by the device
+# tree path libcamera names them with. Rotation is Android's sensor orientation
+# and overrides the one derived from the DT rotation.
+cameras:
+  # the S8+'s rear sensor: Android's orientation is 180 degrees from what
+  # the DT rotation (tuned for Linux applications) gives
+  "/base/soc@0/i2c@10990000/camera@2d":
+    location: back
+    rotation: 90
+    # the 2x2 binned sensor mode, which the hardware ISP takes (30 fps)
+    max-resolution: 2016x1512
+
+  "/base/soc@0/usi@10920000/i2c@0/camera@35":
+    location: front
+    rotation: 270
+    max-resolution: 1632x1224

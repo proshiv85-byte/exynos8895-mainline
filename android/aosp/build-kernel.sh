@@ -30,12 +30,15 @@ if [ ! -f "$B/.config" ] || [ -n "$(find $FRAGS -newer "$B/.config")" ]; then
 	$M olddefconfig >/dev/null
 fi
 $M Image dtbs modules
+# the camera ISP, around Samsung's FIMC-IS libraries
+$M M="$TOP/android/aosp/isp" MO="$B/isp8895" modules
 
 # all modules, stripped, flat (the device's Android.mk installs them to
 # /vendor/lib/modules; modules.load there lists what init loads)
 rm -rf "$O/modules" "$B/mod-stage" && mkdir -p "$O/modules"
 $M INSTALL_MOD_PATH="$B/mod-stage" INSTALL_MOD_STRIP=1 modules_install >/dev/null
 find "$B/mod-stage" -name '*.ko' -exec cp {} "$O/modules/" \;
+${CROSS}strip --strip-debug -o "$O/modules/isp8895.ko" "$B/isp8895/isp8895.ko"
 
 # DEV_RECOVERY: init's fatal "reboot bootloader" lands in TWRP (pstore log
 # kept) instead of Odin mode: the bootloader reboot mode gets the recovery value

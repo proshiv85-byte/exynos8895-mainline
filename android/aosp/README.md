@@ -34,7 +34,8 @@ own device tree, [`device/samsung/exynos8895_mainline`](device/samsung/exynos889
 | Audio | loudspeaker works; headphones and mics untested; no call audio |
 | Sensors | works: auto-rotate, auto-brightness, proximity |
 | Charging, USB (adb) | works; Android's suspend drops the USB connection (no VBUS wakelock): `settings put global stay_on_while_plugged_in 7` |
-| Modem, camera, NFC, fingerprint | not yet |
+| Cameras | rear (12 MP sensor, binned to 2016x1512) and front (1632x1224) at 30 fps through the hardware ISP, autofocus, tap to focus; video recording untested |
+| Modem, NFC, fingerprint | not yet |
 
 ## Building
 
@@ -44,11 +45,14 @@ flashed `vendor.img` replaces: collect them first.
 1. `out/aosp-firmware/`: the files [`tools/twrp/update-binary`](../../tools/twrp/update-binary)
    copies from VENDOR (Wi-Fi, Bluetooth, audio, video decoder, rear camera
    companion), under the same names, plus `exynos8895_acpm_dvfs.fw`
-   ([`tools/get-firmware.sh`](../../tools/get-firmware.sh)).
+   ([`tools/get-firmware.sh`](../../tools/get-firmware.sh)), and the camera
+   ISP's from the same VENDOR `firmware/`: `fimc_is_lib.bin`,
+   `fimc_is_rta_2l2_3h1.bin`, `setfile_2l2.bin`, `setfile_3h1.bin`.
 2. `android/aosp/get-shub.sh <rom vendor.img> <rom system.img> <samsung kernel source>`:
    `lhd` and the libraries it runs on into `out/aosp-shub/root`, the hub patch
    into `out/aosp-firmware`.
-3. `android/gfx/build.sh` (Mesa), `android/aosp/build-kernel.sh` (kernel, modules).
+3. `android/gfx/build.sh` (Mesa), `tools/libcamera/build-android.sh` (libcamera),
+   `android/aosp/build-kernel.sh` (kernel, modules, the ISP module).
 4. `android/aosp/build.sh <aosp 17 tree> -j8`: copies the device tree and the
    prebuilts into the AOSP tree (`setup.sh`, also applies `patches/`), builds,
    and packs `boot-sboot.img`. Full parallelism ran out of memory with 30 GB of RAM.
@@ -85,6 +89,14 @@ Things that are not obvious from the device tree:
   (`modprobe --all=.../modules.load`); nothing else loads it.
 - **Wi-Fi:** AOSP 17 has no wificond and no vendor Wi-Fi HAL is needed;
   wpa_supplicant needs its template config in `/vendor/etc/wifi`.
+- **Cameras:** the frames go sensor, CSIS, memory, ISP, memory. The ISP module
+  ([`isp`](isp)) loads Samsung's FIMC-IS libraries (they run in the kernel, at
+  fixed addresses) and shows up as a memory-to-memory V4L2 device, which
+  libcamera's simple pipeline uses instead of its software ISP. Samsung's 3A
+  sets exposure, gain and focus. The rear camera focuses with the contrast
+  statistics of the companion chip (S5C73C3). The calibration comes from the
+  camera modules' own flash and EEPROM when the module loads, so `vendor.isp`
+  loads it apart from the others and starts the camera provider when done.
 - **Heap:** without a dalvik heap profile ART runs with 16 MB and apps crash
   in a loop (`phone-xhdpi-4096-dalvik-heap.mk`).
 - **Reboot:** Android's reboot reasons ("shell", "userrequested") match no
@@ -98,4 +110,6 @@ Things that are not obvious from the device tree:
   reach the panel a refresh late)
 - a VBUS wakelock, so USB survives Android's suspend
 - one kernel panic under load (instruction abort on a big core)
-- modem, cameras
+- modem
+- cameras: full resolution photos, phase detection autofocus (the companion
+  chip delivers it in the full sensor modes only)

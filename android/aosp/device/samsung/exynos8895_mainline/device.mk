@@ -171,3 +171,18 @@ PRODUCT_OTA_ENFORCE_VINTF_KERNEL_REQUIREMENTS := false
 
 # plain APEXes: no OTA here, and compressed ones would be unpacked to /data
 PRODUCT_COMPRESSED_APEX := false
+
+# ---- cameras: libcamera's camera3 HAL (simple pipeline) behind an own AIDL
+# provider (camera/). The frames go through the hardware ISP (isp8895.ko,
+# Samsung's libraries and setfiles from the firmware directory), through the
+# software ISP without it; tuning files of the latter
+PRODUCT_PACKAGES += \
+    android.hardware.camera.provider-V1-service
+PRODUCT_COPY_FILES += \
+    $(DEVICE_PATH)/camera/prebuilt/libc++_shared.so:$(TARGET_COPY_OUT_VENDOR)/lib64/libc++_shared.so \
+    $(DEVICE_PATH)/camera/camera_hal.yaml:$(TARGET_COPY_OUT_VENDOR)/etc/libcamera/camera_hal.yaml \
+    $(DEVICE_PATH)/camera/media_profiles_V1_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_profiles_V1_0.xml \
+    $(call find-copy-subdir-files,*,$(DEVICE_PATH)/camera/prebuilt/ipa,$(TARGET_COPY_OUT_VENDOR)/etc/libcamera/ipa) \
+    frameworks/native/data/etc/android.hardware.camera.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.xml \
+    frameworks/native/data/etc/android.hardware.camera.front.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.front.xml \
+    frameworks/native/data/etc/android.hardware.camera.autofocus.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.autofocus.xml

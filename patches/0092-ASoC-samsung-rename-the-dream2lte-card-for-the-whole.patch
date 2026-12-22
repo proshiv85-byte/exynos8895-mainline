@@ -1,7 +1,7 @@
 From e1255b4f6710b06eef0b308e908608e41914832d Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Sun, 13 Dec 2026 17:02:41 +0200
-Subject: [PATCH 092/136] ASoC: samsung: rename the dream2lte card for the
+Subject: [PATCH 092/139] ASoC: samsung: rename the dream2lte card for the
  whole S8 family
 
 The Galaxy S8, S8+ and Note 8 share the audio path (ABOX, CS47L93 codec,

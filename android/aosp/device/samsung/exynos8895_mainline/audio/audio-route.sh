@@ -18,6 +18,10 @@ m "HPOUT3L Input 2" AIF1RX2
 m "HPOUT3L Input 1 Volume" 26
 m "HPOUT3L Input 2 Volume" 26
 m "OUT3 Demux" HPOUT4
+# loudspeaker amp at Samsung's gain (+13 dB). Samsung runs it with the
+# limiter off behind Maxim DSM speaker protection; without DSM the amp's
+# limiter (ALC, on by default) stays on.
+m "Speaker Volume" 20
 m "AIF1TX1 Input 1" IN3L
 m "AIF1TX2 Input 1" IN3L
 log -t audio-route "routes set"

@@ -12,7 +12,9 @@ TOP=$PWD
 AOSP=$(realpath "${1:?usage: android/aosp/setup.sh <aosp dir>}")
 DEV=$AOSP/device/samsung/exynos8895_mainline
 K=out/aosp-kernel
-for f in $K/kernel out/android-gfx/stage/lib64/libgallium_dri.so out/aosp-firmware/brcm/brcmfmac4361-pcie.bin; do
+LC=out/libcamera-android/stage
+for f in $K/kernel out/android-gfx/stage/lib64/libgallium_dri.so out/aosp-firmware/brcm/brcmfmac4361-pcie.bin \
+	 out/aosp-firmware/fimc_is_lib.bin $LC/lib64/libcamera-hal.so; do
 	[ -f "$f" ] || { echo "missing $f" >&2; exit 1; }
 done
 
@@ -30,7 +32,8 @@ for pp in android/aosp/patches/*.patch; do
 done
 
 mkdir -p "$DEV"
-rsync -a --delete --exclude=prebuilt android/aosp/device/samsung/exynos8895_mainline/ "$DEV/"
+rsync -a --delete --exclude=/prebuilt --exclude=/camera/prebuilt \
+	android/aosp/device/samsung/exynos8895_mainline/ "$DEV/"
 P=$DEV/prebuilt
 rm -rf "$P" && mkdir -p "$P/modules" "$P/mesa/egl" "$P/firmware"
 cp $K/kernel "$P/kernel"
@@ -40,9 +43,15 @@ cp -r out/aosp-firmware/. "$P/firmware/"
 mkdir -p "$P/shub" && cp -r out/aosp-shub/root "$P/shub/"
 cp out/android-gfx/stage/lib64/libgallium_dri.so "$P/mesa/"
 cp out/android-gfx/stage/lib64/egl/*.so "$P/mesa/egl/"
+# libcamera and its HAL (tools/libcamera/build-android.sh)
+C=$DEV/camera/prebuilt
+rm -rf "$C" && mkdir -p "$C"
+cp $LC/lib64/*.so $LC/lib64/libcamera/ipa/*.so "$C/"
+cp -r $LC/etc/libcamera/ipa "$C/ipa"
 
-# the modules in modules.load and everything they depend on
-need=$(cat "$DEV/modules.load")
+# the modules in modules.load, the ISP (init loads it on its own) and
+# everything they depend on
+need="$(cat "$DEV/modules.load") isp8895.ko"
 while :; do
 	more=$need
 	for m in $need; do
@@ -56,4 +65,4 @@ while :; do
 	need=$more
 done
 for m in $need; do cp "$K/modules/$m" "$P/modules/"; done
-echo "device tree in $DEV: kernel, $(ls "$P/modules" | wc -l) modules, $(find "$P/firmware" -type f | wc -l) firmware files, Mesa"
+echo "device tree in $DEV: kernel, $(ls "$P/modules" | wc -l) modules, $(find "$P/firmware" -type f | wc -l) firmware files, Mesa, libcamera"

@@ -1,0 +1,65 @@
+// Cameras: libcamera's Android HAL (simple pipeline + software ISP), built
+// with the NDK by tools/libcamera/build-android.sh and copied here by
+// android/aosp/setup.sh, behind an own AIDL camera provider (provider/).
+
+cc_defaults {
+    name: "exynos8895_libcamera_defaults",
+    vendor: true,
+    compile_multilib: "64",
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}
+
+cc_prebuilt_library_shared {
+    name: "libcamera-base",
+    defaults: ["exynos8895_libcamera_defaults"],
+    srcs: ["prebuilt/libcamera-base.so"],
+    }
+
+cc_prebuilt_library_shared {
+    name: "libcamera",
+    defaults: ["exynos8895_libcamera_defaults"],
+    srcs: ["prebuilt/libcamera.so"],
+    shared_libs: ["libcamera-base"],
+}
+
+cc_prebuilt_library_shared {
+    name: "libcamera-hal",
+    defaults: ["exynos8895_libcamera_defaults"],
+    srcs: ["prebuilt/libcamera-hal.so"],
+    shared_libs: ["libcamera", "libcamera-base", "libhardware"],
+}
+
+cc_prebuilt_library_shared {
+    name: "ipa_soft_simple",
+    defaults: ["exynos8895_libcamera_defaults"],
+    relative_install_path: "libcamera/ipa",
+    srcs: ["prebuilt/ipa_soft_simple.so"],
+    shared_libs: ["libcamera", "libcamera-base"],
+}
+
+cc_binary {
+    name: "android.hardware.camera.provider-V1-service",
+    vendor: true,
+    relative_install_path: "hw",
+    srcs: ["provider/Provider.cpp"],
+    init_rc: ["provider/camera-provider.rc"],
+    vintf_fragments: ["provider/camera-provider.xml"],
+    shared_libs: [
+        "android.hardware.camera.common-V1-ndk",
+        "android.hardware.camera.device-V1-ndk",
+        "android.hardware.camera.provider-V1-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libcamera_metadata",
+        "libcutils",
+        "libfmq",
+        "liblog",
+        "libutils",
+    ],
+    static_libs: ["libaidlcommonsupport"],
+    header_libs: ["libhardware_headers"],
+    required: ["libcamera-hal", "ipa_soft_simple"],
+}

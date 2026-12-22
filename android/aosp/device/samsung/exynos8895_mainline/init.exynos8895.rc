@@ -73,6 +73,19 @@ service vendor.audio-route /vendor/bin/audio-route.sh
 on early-boot
     exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe --all=/vendor/lib/modules/modules.load
     start vendor.bt-addr
+    start vendor.isp
+
+# ---- camera ISP: on its own, it takes 1.5 s (reads the calibration of the
+# camera modules); the camera provider starts when it is done
+service vendor.isp /vendor/bin/modprobe -d /vendor/lib/modules isp8895
+    user root
+    group root
+    seclabel u:r:su:s0
+    disabled
+    oneshot
+
+on property:init.svc.vendor.isp=stopped
+    start vendor.camera-provider
 
 # ---- Bluetooth: hci0 stays "unconfigured" (invisible to the HAL) until it has
 # its public address (bt/bt-addr.c)

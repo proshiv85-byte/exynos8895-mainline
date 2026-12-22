@@ -1,7 +1,7 @@
 From 5ddcf2239c2bb6de522d6fbb7814fbfe932f83c7 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Sun, 13 Dec 2026 16:21:34 +0200
-Subject: [PATCH 088/136] dt-bindings: arm: samsung: add the Galaxy Note 8
+Subject: [PATCH 088/139] dt-bindings: arm: samsung: add the Galaxy Note 8
  (greatlte)
 
 Add the compatible for the Samsung Galaxy Note 8 (SM-N950F), an

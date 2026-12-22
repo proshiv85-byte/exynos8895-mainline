@@ -1,7 +1,7 @@
 From 209db3eea173dc93e35fa0fa4742690247ff473e Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Sun, 13 Dec 2026 17:02:41 +0200
-Subject: [PATCH 094/136] Input: max77865-pmic: the S8, S8+ and Note 8 share
+Subject: [PATCH 094/139] Input: max77865-pmic: the S8, S8+ and Note 8 share
  the wiring
 
 The haptic motor and the RGB LED are wired the same way on the three

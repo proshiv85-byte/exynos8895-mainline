@@ -1,0 +1,15 @@
+# the AIDL camera provider around libcamera's camera3 HAL
+service vendor.camera-provider /vendor/bin/hw/android.hardware.camera.provider-V1-service
+    interface aidl android.hardware.camera.provider.ICameraProvider/internal/0
+    # started once the ISP's module is loaded: init.exynos8895.rc
+    disabled
+    user cameraserver
+    group audio camera input drmrpc
+    ioprio rt 4
+    task_profiles CameraServiceCapacity MaxPerformance
+    # libcamera's own log (warnings and errors)
+    setenv LIBCAMERA_LOG_FILE /data/vendor/camera/libcamera.log
+    setenv LIBCAMERA_LOG_LEVELS *:WARN
+
+on post-fs-data
+    mkdir /data/vendor/camera 0770 cameraserver camera

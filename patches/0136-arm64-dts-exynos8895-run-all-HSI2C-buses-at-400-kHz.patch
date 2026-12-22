@@ -1,7 +1,7 @@
 From 2ef47a1a9790897728def9dc568de1db3ecd6604 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Mon, 21 Dec 2026 15:38:06 +0200
-Subject: [PATCH 136/136] arm64: dts: exynos8895: run all HSI2C buses at 400
+Subject: [PATCH 136/139] arm64: dts: exynos8895: run all HSI2C buses at 400
  kHz
 
 Without clock-frequency the HSI2C buses run at 100 kHz. Samsung's I2C

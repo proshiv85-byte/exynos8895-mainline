@@ -114,10 +114,10 @@ index b74ed99..246cbce 100644
  	&backend_vkms,	    &backend_mock
 diff --git a/exynos_heap.c b/exynos_heap.c
 new file mode 100644
-index 0000000..05f1297
+index 0000000..654983e
 --- /dev/null
 +++ b/exynos_heap.c
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,270 @@
 +/*
 + * exynos (Exynos8895 DECON-F, Galaxy S8 family): scanout buffers as exynos-drm dumb
 + * buffers, everything else from the dma-buf system heap.
@@ -135,6 +135,7 @@ index 0000000..05f1297
 +#include <stdlib.h>
 +#include <sys/ioctl.h>
 +#include <sys/mman.h>
++#include <sys/stat.h>
 +#include <unistd.h>
 +
 +#include "drv_helpers.h"
@@ -186,12 +187,24 @@ index 0000000..05f1297
 +
 +static int heap_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 +{
++	struct stat st0, st;
 +	int fd;
 +
-+	/* all planes in one buffer, as gralloc hands them out */
-+	for (size_t p = 1; p < bo->meta.num_planes; p++)
-+		if (data->fds[p] != data->fds[0])
++	/*
++	 * All planes in one buffer, as gralloc hands them out. Each plane has
++	 * its own fd once the handle has crossed binder: compare the dma-bufs
++	 * (one inode each), not the fd numbers.
++	 */
++	if (fstat(data->fds[0], &st0))
++		return -errno;
++	for (size_t p = 1; p < bo->meta.num_planes; p++) {
++		if (data->fds[p] == data->fds[0])
++			continue;
++		if (fstat(data->fds[p], &st))
++			return -errno;
++		if (st.st_dev != st0.st_dev || st.st_ino != st0.st_ino)
 +			return -EINVAL;
++	}
 +
 +	fd = dup(data->fds[0]);
 +	if (fd < 0)

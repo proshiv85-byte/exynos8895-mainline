@@ -1,0 +1,309 @@
+simple: use the hardware ISP of the Exynos 8895 when its device is there
+
+The exynos8895-isp memory-to-memory device takes the RAW frames and runs the
+3A of the sensor itself. Without it the software ISP is used as before.
+Its focus controls are passed on as AfMode, AfTrigger and AfWindows: that is
+what makes tap to focus work in Android apps.
+
+diff --git a/include/libcamera/internal/converter/converter_v4l2_m2m.h b/include/libcamera/internal/converter/converter_v4l2_m2m.h
+index 63cea6b..ff74b53 100644
+--- a/include/libcamera/internal/converter/converter_v4l2_m2m.h
++++ b/include/libcamera/internal/converter/converter_v4l2_m2m.h
+@@ -15,6 +15,9 @@
+ #include <tuple>
+ #include <vector>
+ 
++#include <libcamera/base/span.h>
++
++#include <libcamera/controls.h>
+ #include <libcamera/base/log.h>
+ #include <libcamera/base/signal.h>
+ 
+@@ -75,6 +78,8 @@ public:
+ 	std::pair<Rectangle, Rectangle> inputCropBounds(const Stream *stream) override;
+ 
+ 	int applyControls(const Stream *stream, ControlList &ctrls, const V4L2Request *request = nullptr);
++	ControlList getControls(const Stream *stream, Span<const uint32_t> ids);
++	const ControlInfoMap &controls(const Stream *stream) const;
+ 
+ 	int allocateRequests(unsigned int count,
+ 			     std::vector<std::unique_ptr<V4L2Request>> *requests);
+@@ -98,6 +103,8 @@ private:
+ 		void stop();
+ 
+ 		int applyControls(ControlList &ctrls, const V4L2Request *request = nullptr);
++		ControlList getControls(Span<const uint32_t> ids);
++		const ControlInfoMap &controls() const;
+ 
+ 		int queueBuffers(FrameBuffer *input, FrameBuffer *output,
+ 				 const V4L2Request *request = nullptr);
+diff --git a/src/libcamera/converter/converter_v4l2_m2m.cpp b/src/libcamera/converter/converter_v4l2_m2m.cpp
+index ffba043..4d9bf61 100644
+--- a/src/libcamera/converter/converter_v4l2_m2m.cpp
++++ b/src/libcamera/converter/converter_v4l2_m2m.cpp
+@@ -268,6 +268,16 @@ int V4L2M2MConverter::V4L2M2MStream::applyControls(ControlList &ctrls,
+ 	return m2m_->capture()->setControls(&ctrls, request);
+ }
+ 
++ControlList V4L2M2MConverter::V4L2M2MStream::getControls(Span<const uint32_t> ids)
++{
++	return m2m_->capture()->getControls(ids);
++}
++
++const ControlInfoMap &V4L2M2MConverter::V4L2M2MStream::controls() const
++{
++	return m2m_->capture()->controls();
++}
++
+ /* -----------------------------------------------------------------------------
+  * V4L2M2MConverter
+  */
+@@ -780,6 +790,30 @@ int V4L2M2MConverter::applyControls(const Stream *stream, ControlList &ctrls,
+ 	return iter->second->applyControls(ctrls, request);
+ }
+ 
++/**
++ * \brief Read controls of the converter
++ * \param[in] stream The output stream
++ * \param[in] ids The V4L2 control IDs
++ * \return The control values, empty if they can't be read
++ */
++ControlList V4L2M2MConverter::getControls(const Stream *stream, Span<const uint32_t> ids)
++{
++	auto iter = streams_.find(stream);
++	if (iter == streams_.end())
++		return {};
++
++	return iter->second->getControls(ids);
++}
++
++/**
++ * \brief The controls of the converter
++ * \param[in] stream The output stream, which shall be configured
++ */
++const ControlInfoMap &V4L2M2MConverter::controls(const Stream *stream) const
++{
++	return streams_.at(stream)->controls();
++}
++
+ /**
+  * \copydoc libcamera::MediaDevice::allocateRequests
+  */
+@@ -816,6 +850,7 @@ bool V4L2M2MConverter::supportsRequests()
+  * what each converter supports feature-wise.
+  */
+ static std::initializer_list<std::string> compatibles = {
++	"exynos8895-isp",
+ 	"mtk-mdp",
+ 	"pxp",
+ };
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 78a75cb..2bf87e5 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <algorithm>
++#include <array>
+ #include <iterator>
+ #include <list>
+ #include <map>
+@@ -22,6 +23,7 @@
+ #include <vector>
+ 
+ #include <linux/media-bus-format.h>
++#include <linux/v4l2-controls.h>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -30,6 +32,7 @@
+ #include <libcamera/control_ids.h>
+ #include <libcamera/geometry.h>
+ #include <libcamera/pixel_format.h>
++#include <libcamera/property_ids.h>
+ #include <libcamera/stream.h>
+ 
+ #include "libcamera/internal/camera.h"
+@@ -38,6 +41,7 @@
+ #include "libcamera/internal/camera_sensor.h"
+ #include "libcamera/internal/camera_sensor_properties.h"
+ #include "libcamera/internal/converter.h"
++#include "libcamera/internal/converter/converter_v4l2_m2m.h"
+ #include "libcamera/internal/delayed_controls.h"
+ #include "libcamera/internal/device_enumerator.h"
+ #include "libcamera/internal/framebuffer.h"
+@@ -259,7 +263,7 @@ namespace {
+ 
+ static const SimplePipelineInfo supportedDevices[] = {
+ 	{ "dcmipp", {}, false },
+-	{ "exynos8895-csis", {}, true },
++	{ "exynos8895-csis", { { "exynos8895-isp", 1 } }, true },
+ 	{ "imx7-csi", { { "pxp", 1 } }, true },
+ 	{ "intel-ipu6", {}, true },
+ 	{ "intel-ipu7", {}, true },
+@@ -362,6 +366,13 @@ public:
+ 
+ 	std::unique_ptr<Converter> converter_;
+ 	std::unique_ptr<SoftwareIsp> swIsp_;
++
++	/* Autofocus of a converter that runs the 3A, null without one */
++	V4L2M2MConverter *afConverter_ = nullptr;
++	std::optional<int32_t> afMode_;
++	std::optional<std::array<uint32_t, 4>> afArea_;
++	void applyAfControls(const Stream *stream, const ControlList &ctrls);
++	int32_t readAfState(const Stream *stream);
+ 	SimpleFrames frameInfo_;
+ 
+ private:
+@@ -637,6 +648,31 @@ int SimpleCameraData::init()
+ 		}
+ 	}
+ 
++	/*
++	 * The converter doing the ISP's work runs the 3A too, there is no IPA
++	 * to report the controls: the frame durations are what its AE uses.
++	 */
++	if (converter_ && converter->driver() == "exynos8895-isp") {
++		ControlInfoMap::Map ctrls{
++			{ &controls::FrameDurationLimits,
++			  ControlInfo(int64_t{ 33333 }, int64_t{ 66666 }, int64_t{ 33333 }) },
++		};
++
++		if (sensor_->focusLens()) {
++			afConverter_ = static_cast<V4L2M2MConverter *>(converter_.get());
++			ctrls[&controls::AfMode] =
++				ControlInfo(controls::AfModeValues,
++					    ControlValue(static_cast<int32_t>(controls::AfModeContinuous)));
++			ctrls[&controls::AfTrigger] = ControlInfo(controls::AfTriggerValues);
++			ctrls[&controls::AfMetering] = ControlInfo(controls::AfMeteringValues);
++			ctrls[&controls::AfWindows] =
++				ControlInfo(Rectangle(0, 0, 0, 0),
++					    Rectangle(0, 0, 65535, 65535),
++					    Rectangle(0, 0, 0, 0));
++		}
++		controlInfo_ = ControlInfoMap(std::move(ctrls), controls::controls);
++	}
++
+ 	video_ = pipe->video(entities_.back().entity);
+ 	ASSERT(video_);
+ 
+@@ -969,6 +1005,10 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 			return;
+ 		}
+ 
++		if (afConverter_ && !conversionQueue_.front().outputs.empty())
++			applyAfControls(conversionQueue_.front().outputs.begin()->first,
++					conversionQueue_.front().request->controls());
++
+ 		if (converter_)
+ 			converter_->queueBuffers(buffer, conversionQueue_.front().outputs);
+ 		else
+@@ -1034,10 +1074,80 @@ void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
+ 
+ 	/* Complete the buffer and the request. */
+ 	Request *request = buffer->request();
++	if (afConverter_ && buffer->metadata().status == FrameMetadata::FrameSuccess)
++		request->_d()->metadata().set(controls::AfState,
++					      readAfState(&streams_.front()));
+ 	if (pipe->completeBuffer(request, buffer))
+ 		tryCompleteRequest(request);
+ }
+ 
++/* The focus area of the Exynos 8895's ISP: 1/65536 of the frame, width 0: none */
++static constexpr uint32_t kExynosIspAfArea = V4L2_CID_USER_BASE + 0x1280;
++
++void SimpleCameraData::applyAfControls(const Stream *stream, const ControlList &request)
++{
++	const ControlInfoMap &info = afConverter_->controls(stream);
++	const int32_t mode = request.get(controls::AfMode)
++				     .value_or(afMode_.value_or(controls::AfModeContinuous));
++	const auto trigger = request.get(controls::AfTrigger);
++	const auto metering = request.get(controls::AfMetering);
++	const auto windows = request.get(controls::AfWindows);
++
++	if (metering) {
++		std::array<uint32_t, 4> area{};
++		const auto active = sensor_->properties().get(properties::PixelArrayActiveAreas);
++
++		if (*metering == controls::AfMeteringWindows && windows && !windows->empty() &&
++		    active && !active->empty() && !(*active)[0].isNull()) {
++			const Size size = (*active)[0].size();
++			const Rectangle w = (*windows)[0].boundedTo(Rectangle(size));
++
++			area = { static_cast<uint32_t>((uint64_t{ static_cast<uint32_t>(w.x) } << 16) / size.width),
++				 static_cast<uint32_t>((uint64_t{ static_cast<uint32_t>(w.y) } << 16) / size.height),
++				 static_cast<uint32_t>((uint64_t{ w.width } << 16) / size.width),
++				 static_cast<uint32_t>((uint64_t{ w.height } << 16) / size.height) };
++		}
++
++		if (area != afArea_) {
++			ControlList ctrls(info);
++			ctrls.set(kExynosIspAfArea, Span<const uint32_t>(area));
++			if (!afConverter_->applyControls(stream, ctrls))
++				afArea_ = area;
++		}
++	}
++
++	/* The area goes first: the scan that is started here uses it */
++	ControlList ctrls(info);
++	if (mode != afMode_)
++		ctrls.set(V4L2_CID_FOCUS_AUTO,
++			  static_cast<int32_t>(mode == controls::AfModeContinuous));
++	afMode_ = mode;
++	if (trigger && mode == controls::AfModeAuto)
++		ctrls.set(*trigger == controls::AfTriggerStart ? V4L2_CID_AUTO_FOCUS_START
++							       : V4L2_CID_AUTO_FOCUS_STOP,
++			  int32_t{ 1 });
++	if (!ctrls.empty())
++		afConverter_->applyControls(stream, ctrls);
++}
++
++int32_t SimpleCameraData::readAfState(const Stream *stream)
++{
++	static constexpr std::array<uint32_t, 1> ids{ V4L2_CID_AUTO_FOCUS_STATUS };
++	const ControlList ctrls = afConverter_->getControls(stream, ids);
++
++	if (!ctrls.contains(ids[0]))
++		return controls::AfStateIdle;
++
++	const int32_t status = ctrls.get(ids[0]).get<int32_t>();
++	if (status & V4L2_AUTO_FOCUS_STATUS_BUSY)
++		return controls::AfStateScanning;
++	if (status & V4L2_AUTO_FOCUS_STATUS_REACHED)
++		return controls::AfStateFocused;
++	if (status & V4L2_AUTO_FOCUS_STATUS_FAILED)
++		return controls::AfStateFailed;
++	return controls::AfStateIdle;
++}
++
+ void SimpleCameraData::ispStatsReady(uint32_t frame, uint32_t bufferId)
+ {
+ 	swIsp_->processStats(frame, bufferId,
+@@ -1703,6 +1813,9 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 	V4L2Subdevice *frameStartEmitter = data->frameStartEmitter_;
+ 	int ret;
+ 
++	data->afMode_.reset();
++	data->afArea_.reset();
++
+ 	const MediaPad *pad = acquirePipeline(data);
+ 	if (pad) {
+ 		LOG(SimplePipeline, Info)
+@@ -1949,13 +2062,11 @@ bool SimplePipelineHandler::matchDevice(std::shared_ptr<MediaDevice> media,
+ 		}
+ 	}
+ 
+-	if (info.swIspEnabled) {
++	if (info.swIspEnabled && !converter_) {
+ 		/*
+-		 * When the software ISP is enabled, the simple pipeline handler
+-		 * exposes the raw stream, giving a total of two streams. This
+-		 * is mutually exclusive with the presence of a converter.
++		 * When the software ISP is used, the simple pipeline handler
++		 * exposes the raw stream, giving a total of two streams.
+ 		 */
+-		ASSERT(!converter_);
+ 		numStreams = 2;
+ 	}
+ 
