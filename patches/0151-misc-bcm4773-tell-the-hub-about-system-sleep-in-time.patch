@@ -1,0 +1,224 @@
+From 07cb6142b0de40aa7f92d287892dea920667d664 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 23 Dec 2026 09:13:52 +0000
+Subject: [PATCH 151/151] misc: bcm4773: tell the hub about system sleep in
+ time, no transfers during it
+
+The hub was told about a system sleep from the device's suspend callback, but
+its messages go through the loader in userspace, which is frozen by then: the
+notice was sent after the resume, together with the one that ends it, and the
+hub went on sending to an AP that didn't read.
+
+A transfer running at the time of the suspend also switched the hub's interrupt
+on again when it ended, so the next one could start with the SPI controller
+suspended. And the check that the hub still answers could run with the loader
+frozen, and count towards a hub reset.
+
+Send the notices from a PM notifier, before the freeze and after the thaw, keep
+the interrupt and the transfers off until the resume, and hold the check back
+meanwhile. The vendor driver does the first two the same way.
+
+Tested on a Galaxy S8 (SM-G950F), with sensors in use: 60 suspend-to-idle
+cycles of 15 seconds without an unanswered instruction or a hub reset. Before,
+the hub needed 12 resets in 60 cycles.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/misc/bcm4773/bcm4773-core.c | 54 ++++++++++++++++++++++++-----
+ drivers/misc/bcm4773/bcm4773-ssp.c  | 12 ++++---
+ drivers/misc/bcm4773/bcm4773.h      |  3 ++
+ 3 files changed, 57 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/misc/bcm4773/bcm4773-core.c b/drivers/misc/bcm4773/bcm4773-core.c
+index 20fc03cdc..8549053f9 100644
+--- a/drivers/misc/bcm4773/bcm4773-core.c
++++ b/drivers/misc/bcm4773/bcm4773-core.c
+@@ -35,6 +35,7 @@
+ #include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+ #include <linux/spi/spi.h>
++#include <linux/suspend.h>
+ #include <linux/uaccess.h>
+ #include <linux/unaligned.h>
+ 
+@@ -153,7 +154,8 @@ static void bcm4773_enable_irq(struct bcm4773 *bcm)
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&bcm->irq_lock, flags);
+-	if (!bcm->irq_enabled && !bcm->stopping && bcm->tty.busy) {
++	if (!bcm->irq_enabled && !bcm->stopping && !bcm->suspended &&
++	    bcm->tty.busy) {
+ 		bcm->irq_enabled = true;
+ 		enable_irq(bcm->irq);
+ 	}
+@@ -217,7 +219,7 @@ static irqreturn_t bcm4773_irq(int irq, void *data)
+ 		return IRQ_HANDLED;
+ 
+ 	bcm4773_disable_irq(bcm);
+-	if (!bcm->stopping)
++	if (!bcm->stopping && !bcm->suspended)
+ 		queue_work(bcm->wq, &bcm->xfer_work);
+ 
+ 	return IRQ_HANDLED;
+@@ -570,7 +572,7 @@ static ssize_t bcm4773_tty_write(struct file *file, const char __user *buf,
+ 	if (ret)
+ 		return ret;
+ 
+-	if (!bcm->stopping)
++	if (!bcm->stopping && !bcm->suspended)
+ 		queue_work(bcm->wq, &bcm->xfer_work);
+ 
+ 	return copied;
+@@ -839,6 +841,30 @@ static void bcm4773_cdev_exit(struct bcm4773_cdev *cd)
+ 	kfifo_free(&cd->fifo);
+ }
+ 
++/*
++ * Messages for the hub go through the loader in userspace, which puts them
++ * into the chip's transport protocol. The device's suspend callback is too
++ * late to tell the hub about a system sleep: the loader is frozen by then, and
++ * would send the notice after the resume. Do it before the freeze and after
++ * the thaw, as the vendor driver does, with the vendor's 20 ms for the hub.
++ */
++static int bcm4773_pm_notify(struct notifier_block *nb, unsigned long action,
++			     void *data)
++{
++	struct bcm4773 *bcm = container_of(nb, struct bcm4773, pm_nb);
++
++	switch (action) {
++	case PM_SUSPEND_PREPARE:
++		bcm4773_ssp_suspend(bcm->ssp);
++		msleep(20);
++		break;
++	case PM_POST_SUSPEND:
++		bcm4773_ssp_resume(bcm->ssp);
++		break;
++	}
++	return NOTIFY_OK;
++}
++
+ static int bcm4773_probe(struct spi_device *spi)
+ {
+ 	struct device *dev = &spi->dev;
+@@ -932,9 +958,16 @@ static int bcm4773_probe(struct spi_device *spi)
+ 	if (ret)
+ 		goto err_patch;
+ 
++	bcm->pm_nb.notifier_call = bcm4773_pm_notify;
++	ret = register_pm_notifier(&bcm->pm_nb);
++	if (ret)
++		goto err_ssp;
++
+ 	dev_info(dev, "BCM4773 sensor hub, patch %s\n", bcm->patch_name);
+ 	return 0;
+ 
++err_ssp:
++	bcm4773_ssp_exit(bcm);
+ err_patch:
+ 	misc_deregister(&bcm->patch);
+ err_control:
+@@ -965,6 +998,7 @@ static void bcm4773_remove(struct spi_device *spi)
+ {
+ 	struct bcm4773 *bcm = spi_get_drvdata(spi);
+ 
++	unregister_pm_notifier(&bcm->pm_nb);
+ 	bcm4773_stop(bcm);
+ 	bcm4773_ssp_exit(bcm);
+ 	misc_deregister(&bcm->patch);
+@@ -986,12 +1020,14 @@ static int bcm4773_suspend(struct device *dev)
+ {
+ 	struct bcm4773 *bcm = dev_get_drvdata(dev);
+ 
+-	if (bcm->ssp)
+-		bcm4773_ssp_suspend(bcm->ssp);
+ 	/*
+ 	 * The hub keeps running and raises host_req for its next data, which
+-	 * nobody serves until resume: not a wakeup source.
++	 * nobody serves until resume: not a wakeup source. The transfer work
++	 * switches the interrupt back on when it is done: set the flag first,
++	 * or a transfer running now leaves it on, and the next one starts
++	 * while the SPI controller and the pins are suspended.
+ 	 */
++	bcm->suspended = true;
+ 	bcm4773_disable_irq(bcm);
+ 	flush_workqueue(bcm->wq);
+ 
+@@ -1002,9 +1038,11 @@ static int bcm4773_resume(struct device *dev)
+ {
+ 	struct bcm4773 *bcm = dev_get_drvdata(dev);
+ 
++	bcm->suspended = false;
+ 	bcm4773_enable_irq(bcm);
+-	if (bcm->ssp)
+-		bcm4773_ssp_resume(bcm->ssp);
++	/* anything written while suspended */
++	if (!kfifo_is_empty(&bcm->txfifo))
++		queue_work(bcm->wq, &bcm->xfer_work);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/misc/bcm4773/bcm4773-ssp.c b/drivers/misc/bcm4773/bcm4773-ssp.c
+index 88780b3c8..a1a317909 100644
+--- a/drivers/misc/bcm4773/bcm4773-ssp.c
++++ b/drivers/misc/bcm4773/bcm4773-ssp.c
+@@ -680,12 +680,14 @@ static void ssp_idle_work(struct work_struct *work)
+ 	mutex_unlock(&ssp->lock);
+ 
+ 	if (active)
+-		schedule_delayed_work(&ssp->idle_work,
+-				      msecs_to_jiffies(SSP_IDLE_MS));
++		queue_delayed_work(system_freezable_wq, &ssp->idle_work,
++				   msecs_to_jiffies(SSP_IDLE_MS));
+ }
+ 
+ void bcm4773_ssp_suspend(struct bcm4773_ssp *ssp)
+ {
++	/* its instructions would go unanswered with the loader frozen */
++	cancel_delayed_work_sync(&ssp->idle_work);
+ 	mutex_lock(&ssp->lock);
+ 	if (ssp->initialized)
+ 		ssp_xfer(ssp, AP_STATUS_SUSPEND, AP2HUB_WRITE, 0, NULL, 0);
+@@ -698,6 +700,8 @@ void bcm4773_ssp_resume(struct bcm4773_ssp *ssp)
+ 	if (ssp->initialized)
+ 		ssp_xfer(ssp, AP_STATUS_RESUME, AP2HUB_WRITE, 0, NULL, 0);
+ 	mutex_unlock(&ssp->lock);
++	queue_delayed_work(system_freezable_wq, &ssp->idle_work,
++			   msecs_to_jiffies(SSP_IDLE_MS));
+ }
+ 
+ /* ----------------------------------------------------------------------
+@@ -726,8 +730,8 @@ static int ssp_sensor_get(struct ssp_sensor *s)
+ 		ret = ssp_sensor_add(s);
+ 		if (!ret)
+ 			s->enabled = true;
+-		schedule_delayed_work(&ssp->idle_work,
+-				      msecs_to_jiffies(SSP_IDLE_MS));
++		queue_delayed_work(system_freezable_wq, &ssp->idle_work,
++				   msecs_to_jiffies(SSP_IDLE_MS));
+ 	}
+ 	mutex_unlock(&ssp->lock);
+ 	if (ret)
+diff --git a/drivers/misc/bcm4773/bcm4773.h b/drivers/misc/bcm4773/bcm4773.h
+index 5025ec443..55fc6800b 100644
+--- a/drivers/misc/bcm4773/bcm4773.h
++++ b/drivers/misc/bcm4773/bcm4773.h
+@@ -9,6 +9,7 @@
+ #ifndef __BCM4773_H__
+ #define __BCM4773_H__
+ 
++#include <linux/notifier.h>
+ #include <linux/kfifo.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mutex.h>
+@@ -59,6 +60,8 @@ struct bcm4773 {
+ 	spinlock_t irq_lock;		/* protects irq_enabled */
+ 	bool irq_enabled;
+ 	bool stopping;
++	bool suspended;			/* no transfers in system sleep */
++	struct notifier_block pm_nb;
+ 
+ 	u8 *tx;				/* SPI buffers, DMA safe */
+ 	u8 *rx;
+-- 
+2.56.1
+
