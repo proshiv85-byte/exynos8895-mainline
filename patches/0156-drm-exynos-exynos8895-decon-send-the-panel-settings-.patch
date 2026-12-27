@@ -1,0 +1,105 @@
+From 388a770c9f665c2f839f99a118f2f3cbb9eedd9f Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 27 Dec 2026 22:03:26 +0000
+Subject: [PATCH 156/157] drm/exynos: exynos8895-decon: send the panel settings
+ at every screen on
+
+The vendor driver sends its whole panel initialisation each time the
+screen is turned on. This driver sends only sleep-out, the brightness and
+display-on. Among the settings left out is TSP_HSYNC, the panel's timing
+signal for the touch controller.
+
+Without it the S6SY761 of a Galaxy S8 (SM-G950F) switches its noise mode
+on and off several times a second while touched, lets go of all fingers
+and finds them again about 20 ms later: 212 times in a 55 s test with two
+fingers, so two-finger gestures often failed. With the settings sent it
+was 0 times in the same test, also after the screen was off and on again.
+
+Send them once for a panel left on by the bootloader, and after every
+sleep-out. They are the same for the S8, S8+ and Note 8 in the vendor
+kernel, but for two more bytes of TSP_HSYNC on the S8.
+
+Tested on a Galaxy S8; the S8+ and Note 8 values are from the vendor's
+source only.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/gpu/drm/exynos/exynos8895_drm_decon.c | 50 ++++++++++++++++++-
+ 1 file changed, 49 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+index 99384a04c..8a91c8d3a 100644
+--- a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
++++ b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+@@ -121,6 +121,8 @@ struct decon8895_context {
+ 	/* serialises panel commands and panel_on */
+ 	struct mutex panel_lock;
+ 	bool panel_on;
++	/* decon8895_panel_settings() sent since the bootloader */
++	bool panel_set_up;
+ 	/* bootloader framebuffer, scanned out while the CRTC is off */
+ 	u32 boot_fb;
+ 	u32 boot_src_size;
+@@ -225,15 +227,61 @@ static int decon8895_panel_set_brightness(struct decon8895_context *ctx,
+ 	return ret;
+ }
+ 
++/*
++ * The part of the vendor's panel settings that isn't about the picture path.
++ * The vendor driver sends it at every screen on. TSP_HSYNC is the timing
++ * signal for the touch controller, FFC goes with the DSI clock.
++ */
++static int decon8895_panel_settings(struct decon8895_context *ctx)
++{
++	static const u8 ffc[] = {
++		0xc5, 0x0d, 0x08, 0x40, 0x19, 0xb7, 0x07, 0x1f, 0x81, 0x25,
++		0xce, 0x79, 0x77, 0x73, 0x00, 0xff, 0x78, 0x8f, 0x00, 0x00
++	};
++	/* the last two bytes are for the S8's panel only */
++	static const u8 tsp_hsync[] = {
++		0xb9, 0x01, 0x0b, 0x91, 0x00, 0x09, 0x11, 0x03
++	};
++	size_t tsp_len = sizeof(tsp_hsync);
++	int ret = 0;
++
++	if (!of_machine_is_compatible("samsung,dreamlte"))
++		tsp_len -= 2;
++
++	decon8895_dcs(ctx, ret, S6E3HA6_KEY2, 0x5a, 0x5a);
++	decon8895_dcs(ctx, ret, 0xed, 0x4c);	/* error flag */
++	if (!ret)
++		ret = decon8895_dsi_write(ctx, ffc, sizeof(ffc));
++	if (!ret)
++		ret = decon8895_dsi_write(ctx, tsp_hsync, tsp_len);
++	decon8895_dcs(ctx, ret, 0xb0, 0x03);
++	decon8895_dcs(ctx, ret, 0xf6, 0x53);
++	decon8895_dcs(ctx, ret, 0xb0, 0x08);
++	decon8895_dcs(ctx, ret, 0xf6, 0x80);
++	decon8895_dcs(ctx, ret, S6E3HA6_KEY2, 0xa5, 0xa5);
++	if (ret)
++		dev_err(ctx->dev, "panel settings failed: %d\n", ret);
++	ctx->panel_set_up = !ret;
++
++	return ret;
++}
++
+ static void decon8895_panel_on(struct decon8895_context *ctx)
+ {
+ 	int ret = 0;
+ 
+ 	mutex_lock(&ctx->panel_lock);
+-	if (ctx->panel_on)
++	if (ctx->panel_on) {
++		/* on since the bootloader, which may not have sent these */
++		if (!ctx->panel_set_up)
++			decon8895_panel_settings(ctx);
+ 		goto out;
++	}
+ 
+ 	decon8895_dcs(ctx, ret, MIPI_DCS_EXIT_SLEEP_MODE);
++	msleep(10);
++	if (!ret)
++		decon8895_panel_settings(ctx);
+ 	/* let the panel take at least one frame before showing it */
+ 	msleep(20);
+ 	ret = decon8895_panel_set_brightness(ctx,
