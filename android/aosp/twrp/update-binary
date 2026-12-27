@@ -1,11 +1,14 @@
 #!/sbin/sh
 #
-# TWRP installer for AOSP 17 on the mainline kernel, Galaxy S8+ (SM-G955F)
-# and S8 (SM-G950F): the same images serve both.
+# TWRP installer for AOSP 17 on the mainline kernel, Galaxy S8+ (SM-G955F),
+# S8 (SM-G950F) and Note 8 (SM-N950F): the same images serve all three.
 #
 # Checks the phone, the partitions and the images in this zip first, then
 # writes VENDOR, SYSTEM and BOOT and verifies each of them. Does not touch
-# /data: format it in TWRP when coming from another ROM.
+# /data, which must be ext4: format it in TWRP when coming from another ROM.
+#
+# TWRP's shell may have 32-bit arithmetic: sizes are compared with awk and
+# large partitions are read in MiB units.
 
 OUTFD=/proc/self/fd/$2
 ZIP=$3
@@ -27,7 +30,7 @@ chmod 755 "$TMP/sparse_write"
 
 ui_print " "
 ui_print "AOSP 17 on the mainline kernel"
-ui_print "Galaxy S8+ / S8 (Exynos)"
+ui_print "Galaxy S8+ / S8 / Note 8 (Exynos)"
 ui_print "$(cat "$TMP/build-info")"
 ui_print " "
 
@@ -37,7 +40,11 @@ bl=$(getprop ro.boot.bootloader)
 case "$bl" in
 	G955F*) ui_print "Phone: Galaxy S8+ ($bl)" ;;
 	G950F*) ui_print "Phone: Galaxy S8 ($bl)" ;;
-	*) abort "only for the SM-G955F and SM-G950F (bootloader: '${bl:-unknown}')" ;;
+	N950F*)
+		ui_print "Phone: Galaxy Note 8 ($bl)"
+		ui_print "Boots on a Note 8, little tested there yet:"
+		ui_print "no rear cameras, no S Pen." ;;
+	*) abort "only for the SM-G955F, SM-G950F and SM-N950F (bootloader: '${bl:-unknown}')" ;;
 esac
 
 part() {
@@ -46,16 +53,38 @@ part() {
 	done
 }
 BOOT=$(part BOOT); SYSTEM=$(part SYSTEM); VENDOR=$(part VENDOR); HIDDEN=$(part HIDDEN)
+DATA=$(part USERDATA)
 [ -b "$BOOT" ] && [ -b "$SYSTEM" ] || abort "BOOT or SYSTEM partition not found"
 [ -b "$VENDOR" ] || abort "no VENDOR partition: the phone has to be repartitioned for Treble first"
 [ -b "$HIDDEN" ] || abort "no HIDDEN partition: Android needs it for /metadata"
 
+# The kernel has no F2FS and Android mounts /data as ext4 only: with anything
+# else it stays at the boot animation. Compares the magic number at an offset of
+# USERDATA (by checksum: not every TWRP's od can print bytes).
+magic() {
+	[ "$(dd if="$DATA" bs=1 skip="$1" count="$2" 2>/dev/null | sha256sum)" = "$(printf "$3" | sha256sum)" ]
+}
+[ -b "$DATA" ] || abort "USERDATA partition not found"
+if ! magic 1080 2 '\123\357'; then
+	fs="not ext4"
+	magic 1024 4 '\020\040\365\362' && fs="F2FS"
+	ui_print "/data is $fs, this ROM needs ext4. In TWRP:"
+	ui_print "  Wipe > Advanced Wipe, tick Data,"
+	ui_print "  Repair or Change File System,"
+	ui_print "  Change File System > EXT4"
+	ui_print "It erases the phone's data and internal"
+	ui_print "storage: copy this zip to an SD card first."
+	abort "/data has to be ext4"
+fi
+
 # SHA256SUMS: <file> <sum in the zip> <sum on the partition> <size on the partition>
 field() { while read -r f a b c; do [ "$f" = "$1" ] && eval "echo \$$2"; done < "$TMP/SHA256SUMS"; }
+mib() { awk -v n="$1" -v u="${2:-1}" 'BEGIN { printf "%.0f", n * u / 1048576 }'; }
 check_fits() {
-	have=$(blockdev --getsize64 "$2"); need=$(field "$1" c)
-	[ -n "$need" ] && [ -n "$have" ] && [ "$have" -ge "$need" ] ||
-		abort "$1 needs $need bytes, the partition has ${have:-unknown}"
+	have=$(cat "/sys/class/block/${2##*/}/size" 2>/dev/null); need=$(field "$1" c)
+	# have: 512-byte sectors, need: bytes
+	awk -v h="$have" -v n="$need" 'BEGIN { exit !(h > 0 && n > 0 && h * 512 >= n) }' ||
+		abort "$1 needs $(mib "$need") MiB, the partition has $(mib "${have:-0}" 512) MiB"
 }
 check_fits boot.img "$BOOT"
 check_fits system.img "$SYSTEM"
@@ -76,7 +105,12 @@ progress 0.2
 # ---- flash; BOOT last, so an interrupted install keeps the old kernel
 verify() {
 	sync; echo 3 > /proc/sys/vm/drop_caches
-	got=$(head -c "$(field "$1" c)" "$2" | sha256sum | cut -d' ' -f1)
+	size=$(field "$1" c)
+	if awk -v n="$size" 'BEGIN { exit n % 1048576 != 0 }'; then
+		got=$(dd if="$2" bs=1048576 count="$(mib "$size")" 2>/dev/null | sha256sum | cut -d' ' -f1)
+	else
+		got=$(head -c "$size" "$2" | sha256sum | cut -d' ' -f1)
+	fi
 	[ "$got" = "$(field "$1" b)" ] || fail "$1: the partition does not match after writing"
 	ui_print "  verified"
 }

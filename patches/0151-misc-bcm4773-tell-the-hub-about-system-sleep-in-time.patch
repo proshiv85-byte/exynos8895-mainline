@@ -1,7 +1,7 @@
 From 15fd3554faa22a43f4da230f2af0689cccbf35cc Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Wed, 23 Dec 2026 09:13:52 +0000
-Subject: [PATCH 151/151] misc: bcm4773: tell the hub about system sleep in
+Subject: [PATCH 151/152] misc: bcm4773: tell the hub about system sleep in
  time, no transfers during it
 
 The hub was told about a system sleep from the device's suspend callback, but

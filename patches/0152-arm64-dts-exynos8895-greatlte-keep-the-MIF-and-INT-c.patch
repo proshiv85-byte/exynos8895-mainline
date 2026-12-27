@@ -1,0 +1,76 @@
+From 496a7de7b7e4a4862e2697a80f13ee28f46257b0 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Sun, 27 Dec 2026 18:57:30 +0200
+Subject: [PATCH 152/152] arm64: dts: exynos8895-greatlte: keep the MIF and INT
+ clocks at boot rate
+
+The first Note 8 to boot this kernel hung at 0.8 s, right after the first
+MIF requests to the APM firmware: 1794 MHz from assigned-clock-rates, then
+208 MHz, the lowest OPP. A flag already cached in memory read back as 0
+there, which looks like corrupted RAM.
+
+Leave one OPP for each of the two, the boot rates (MIF 1794 MHz, INT
+667 MHz), so that the memory clock never changes. With this the phone
+boots to Android. Which of the lower levels fails is not known; the S8 and
+S8+ keep scaling.
+
+Drop the "untested" from the file's header as well.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ .../boot/dts/exynos/exynos8895-greatlte.dts   | 35 ++++++++++++++++---
+ 1 file changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-greatlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-greatlte.dts
+index dfbae57ef..87674b656 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-greatlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-greatlte.dts
+@@ -2,10 +2,11 @@
+ /*
+  * Samsung Galaxy Note 8 (greatlte/SM-N950F) device tree source
+  *
+- * Untested: the differences to the S8+ come from the vendor device tree
+- * (exynos8895-greatlte_eur_open_06). No S Pen (Wacom W90xx)
+- * yet; the rear camera stack (a second, telephoto module and another
+- * OIS controller) is left off until it can be tried.
++ * The differences to the S8+ come from the vendor device tree
++ * (exynos8895-greatlte_eur_open_06). Boots on a Note 8, but not every device
++ * has been tried there. No S Pen (Wacom W90xx) yet; the rear camera stack (a
++ * second, telephoto module and another OIS controller) is left off until it
++ * can be tried.
+  */
+ 
+ /dts-v1/;
+@@ -54,6 +55,32 @@ touchscreen@48 {
+ 	};
+ };
+ 
++/*
++ * Keep the memory and internal bus clocks at their boot rates: the first Note 8
++ * to boot this hung right after the first MIF requests (1794, then 208 MHz),
++ * apparently with corrupted RAM. With one OPP each the APM only gets the
++ * boot rate. INT stays up with MIF, whose higher levels want a minimum INT.
++ */
++&mif_opp_table {
++	/delete-node/ opp-208000000;
++	/delete-node/ opp-286000000;
++	/delete-node/ opp-421000000;
++	/delete-node/ opp-546000000;
++	/delete-node/ opp-676000000;
++	/delete-node/ opp-845000000;
++	/delete-node/ opp-1014000000;
++	/delete-node/ opp-1352000000;
++	/delete-node/ opp-1540000000;
++};
++
++&int_opp_table {
++	/delete-node/ opp-178000000;
++	/delete-node/ opp-267000000;
++	/delete-node/ opp-333000000;
++	/delete-node/ opp-400000000;
++	/delete-node/ opp-533000000;
++};
++
+ /* BUCK2 feeds the LDOs here and BUCK1 is the companion's 0.8 V core */
+ &pmb02_buck1 {
+ 	/delete-property/ regulator-always-on;

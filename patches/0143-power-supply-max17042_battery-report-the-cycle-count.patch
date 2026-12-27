@@ -1,7 +1,7 @@
 From fb31e96b8de4ed946b6490accf8cae410f65bce2 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Sun, 20 Dec 2026 14:25:24 +0000
-Subject: [PATCH 143/151] power: supply: max17042_battery: report the cycle
+Subject: [PATCH 143/152] power: supply: max17042_battery: report the cycle
  count in whole cycles
 
 The Cycles register of the MAX17042, MAX17047 and MAX17050 counts in 1 %

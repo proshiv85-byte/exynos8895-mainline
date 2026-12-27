@@ -1,5 +1,5 @@
 #!/bin/bash
-# TWRP-flashable zip of the AOSP 17 build, for the Galaxy S8+ and S8:
+# TWRP-flashable zip of the AOSP 17 build, for the Galaxy S8+, S8 and Note 8:
 #
 #   android/aosp/make-twrp-zip.sh <boot-sboot.img> <system.img> <vendor.img>
 #

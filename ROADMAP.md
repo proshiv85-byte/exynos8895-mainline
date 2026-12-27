@@ -55,7 +55,6 @@ already works.
 
 - Run checkpatch on all patches and write dt-binding docs, before any of this goes upstream.
 - Remove the dev-loop leftovers from the phone at the end: the autorecovery flag and `/root/mainline/init-wrapper`.
-- The original 4.4 kernel is backed up at `backup/sda7-armtix-k37.img` if you want to go back.
 
 ## Suggested order
 

@@ -1,7 +1,7 @@
 From a18bc78676e6ea4bea03447d95baaa71c82dfd53 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Tue, 15 Dec 2026 15:00:26 +0000
-Subject: [PATCH 150/151] misc: bcm4773: don't wake the system for sensor data
+Subject: [PATCH 150/152] misc: bcm4773: don't wake the system for sensor data
 
 The hub raises host_req for its next data, which the suspended driver
 doesn't serve: the line stays high. As a wakeup source it ended every
