@@ -20,6 +20,7 @@
 
 #include <config.h>
 
+#include <stdio.h>
 #include <gio/gio.h>
 #include <gio/gunixsocketaddress.h>
 
@@ -92,6 +93,156 @@ setup_ports (MMBroadbandModem *self)
 }
 
 /*****************************************************************************/
+/* Location on LTE: +CEREG gives 0001 as the tracking area, whatever the area
+ * is. shannond has the right one, with its cell, from the CP's registration
+ * notice. Both come at a cell change, in any order: only a matching pair is
+ * reported, and until it is there the last one stays. */
+
+#define CELL_TAG   "shannon-lte-cell"
+#define CELL_TRIES 15   /* 5 in the first 2 s, then every 5 s */
+
+static void   shannond_request_async  (gpointer             self,
+                                       gchar               *command,
+                                       guint                timeout_secs,
+                                       GAsyncReadyCallback  callback,
+                                       gpointer             user_data);
+static gchar *shannond_request_finish (GAsyncResult  *res,
+                                       GError       **error);
+
+typedef struct {
+    MMBroadbandModemShannon *self;
+    guint                    cell;  /* from +CEREG; 0: take shannond's */
+    guint                    tries;
+} CellRequest;
+
+static void cell_request_run (CellRequest *request);
+
+static void
+cell_request_free (CellRequest *request)
+{
+    g_object_unref (request->self);
+    g_slice_free (CellRequest, request);
+}
+
+static gboolean
+cell_request_again (CellRequest *request)
+{
+    cell_request_run (request);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+cell_request_ready (GObject      *self,
+                    GAsyncResult *res,
+                    CellRequest  *request)
+{
+    g_autofree gchar *reply = NULL;
+    guint             area = 0;
+    guint             cell = 0;
+
+    reply = shannond_request_finish (res, NULL);
+
+    /* another cell since */
+    if (request->cell &&
+        request->cell != GPOINTER_TO_UINT (g_object_get_data (self, CELL_TAG))) {
+        cell_request_free (request);
+        return;
+    }
+
+    if (reply && sscanf (reply, "lte %x %x", &area, &cell) == 2 &&
+        (!request->cell || cell == request->cell)) {
+        mm_iface_modem_3gpp_update_location (MM_IFACE_MODEM_3GPP (self), 0, area, cell);
+        cell_request_free (request);
+        return;
+    }
+
+    if (request->cell && --request->tries) {
+        g_timeout_add (request->tries > CELL_TRIES - 5 ? 500 : 5000,
+                       (GSourceFunc) cell_request_again, request);
+        return;
+    }
+    cell_request_free (request);
+}
+
+static void
+cell_request_run (CellRequest *request)
+{
+    shannond_request_async (request->self, g_strdup ("cell"), 5,
+                            (GAsyncReadyCallback) cell_request_ready, request);
+}
+
+static void
+cell_request_start (MMBroadbandModemShannon *self,
+                    guint                    cell)
+{
+    CellRequest *request;
+
+    request = g_slice_new0 (CellRequest);
+    request->self = g_object_ref (self);
+    request->cell = cell;
+    request->tries = CELL_TRIES;
+    cell_request_run (request);
+}
+
+/* As the generic handler, but with the location from shannond */
+static void
+lte_registration_changed (MMPortSerialAt          *port,
+                          GMatchInfo              *info,
+                          MMBroadbandModemShannon *self)
+{
+    guint   state = 0;
+    guint64 cell = 0;
+
+    if (!mm_get_uint_from_match_info (info, 1, &state) ||
+        !mm_get_u64_from_hex_match_info (info, 2, &cell))
+        return;
+
+    mm_iface_modem_3gpp_update_eps_registration_state (MM_IFACE_MODEM_3GPP (self),
+                                                       (MMModem3gppRegistrationState) state, FALSE);
+    mm_iface_modem_3gpp_update_access_technologies (MM_IFACE_MODEM_3GPP (self),
+                                                    MM_MODEM_ACCESS_TECHNOLOGY_LTE);
+    g_object_set_data (G_OBJECT (self), CELL_TAG, GUINT_TO_POINTER ((guint) cell));
+    if (cell)
+        cell_request_start (self, (guint) cell);
+}
+
+/* +CREG and +CGREG on LTE carry an area and a cell of the 2G/3G side: take the
+ * state, as the generic handler does, but not the location */
+static void
+other_registration_changed (MMPortSerialAt          *port,
+                            GMatchInfo              *info,
+                            MMBroadbandModemShannon *self)
+{
+    g_autofree gchar *name = NULL;
+    guint             state = 0;
+
+    name = g_match_info_fetch (info, 1);
+    if (!name || !mm_get_uint_from_match_info (info, 2, &state))
+        return;
+
+    if (g_str_equal (name, "CGREG"))
+        mm_iface_modem_3gpp_update_ps_registration_state (MM_IFACE_MODEM_3GPP (self),
+                                                          (MMModem3gppRegistrationState) state, FALSE);
+    else
+        mm_iface_modem_3gpp_update_cs_registration_state (MM_IFACE_MODEM_3GPP (self),
+                                                          (MMModem3gppRegistrationState) state, FALSE);
+    mm_iface_modem_3gpp_update_access_technologies (MM_IFACE_MODEM_3GPP (self),
+                                                    MM_MODEM_ACCESS_TECHNOLOGY_LTE);
+}
+
+static gboolean
+run_registration_checks_finish (MMIfaceModem3gpp  *self,
+                                GAsyncResult      *res,
+                                GError           **error)
+{
+    if (!iface_modem_3gpp_parent->run_registration_checks_finish (self, res, error))
+        return FALSE;
+    /* the replies had 0001 too */
+    cell_request_start (MM_BROADBAND_MODEM_SHANNON (self), 0);
+    return TRUE;
+}
+
+/*****************************************************************************/
 /* Registration: drop the empty 2G/3G reports on LTE */
 
 static void
@@ -100,6 +251,8 @@ setup_unsolicited_registration_events (MMIfaceModem3gpp    *self,
                                        gpointer             user_data)
 {
     g_autoptr(GRegex)  no_cs = NULL;
+    g_autoptr(GRegex)  lte = NULL;
+    g_autoptr(GRegex)  other = NULL;
     MMPortSerialAt    *ports[2];
     guint              i;
 
@@ -111,13 +264,26 @@ setup_unsolicited_registration_events (MMIfaceModem3gpp    *self,
      * leaves the modem "searching". +CEREG has the real state. */
     no_cs = g_regex_new ("\\r\\n\\+CG?REG:\\s*[02],\"?0000\"?,\"?0000\"?,7(?:,\"?[0-9A-F]+\"?)?\\r\\n",
                          G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    /* "+CEREG: [<n>,]<stat>,<tac>,<ci>,7" */
+    lte = g_regex_new ("\\r\\n\\+CEREG:\\s*(?:[0-9],)?([0-9]),\"?[0-9A-F]{4}\"?,\"?([0-9A-F]{1,8})\"?,7\\r\\n",
+                       G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    /* "+CREG: [<n>,]<stat>,<lac>,<ci>,7", "+CGREG: ...,7[,<rac>]" */
+    other = g_regex_new ("\\r\\n\\+(CG?REG):\\s*(?:[0-9],)?([0-9]),\"?[0-9A-F]{4}\"?,\"?[0-9A-F]{4,8}\"?,7(?:,\"?[0-9A-F]+\"?)?\\r\\n",
+                         G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     /* The last handler added sees a message first: after the parent's, which
      * are set by now */
     ports[0] = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
     ports[1] = mm_base_modem_peek_port_secondary (MM_BASE_MODEM (self));
     for (i = 0; i < G_N_ELEMENTS (ports); i++) {
-        if (ports[i])
-            mm_port_serial_at_add_unsolicited_msg_handler (ports[i], no_cs, NULL, NULL, NULL);
+        if (!ports[i])
+            continue;
+        mm_port_serial_at_add_unsolicited_msg_handler (ports[i], other,
+                                                       (MMPortSerialAtUnsolicitedMsgFn) other_registration_changed,
+                                                       self, NULL);
+        mm_port_serial_at_add_unsolicited_msg_handler (ports[i], lte,
+                                                       (MMPortSerialAtUnsolicitedMsgFn) lte_registration_changed,
+                                                       self, NULL);
+        mm_port_serial_at_add_unsolicited_msg_handler (ports[i], no_cs, NULL, NULL, NULL);
     }
 }
 
@@ -1116,6 +1282,7 @@ iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface)
     iface_modem_3gpp_parent = g_type_interface_peek_parent (iface);
 
     iface->setup_unsolicited_registration_events = setup_unsolicited_registration_events;
+    iface->run_registration_checks_finish = run_registration_checks_finish;
     iface->load_operator_name = load_operator_name;
     iface->load_operator_name_finish = load_operator_name_finish;
 }

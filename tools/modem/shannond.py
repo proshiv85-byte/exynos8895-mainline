@@ -429,7 +429,7 @@ def auto_define(cid, n):
 
 
 def auto_input(g, i, d):
-    global ext_len, auto_step, auto_apns, auto_pos, auto_good, auto_imsi
+    global ext_len, auto_step, auto_apns, auto_pos, auto_good, auto_imsi, lte_cell
     if (g, i) == (0x0f, 0x3a) or (g, i) == (0x80, 0x01) and d[:2] == b'\x0f\x3a':
         ext_len = g == 0x0f
         if auto_step == 'ext_len':
@@ -458,6 +458,12 @@ def auto_input(g, i, d):
             reg_status[dom] = d[2]
         if d[0] in (0x20, 0x21) and d[2] in (2, 6):
             auto_good = True
+        # cell and tracking area, little endian; the CP's own +CEREG gives 0001 as the area
+        lte_cell = None
+        if d[0] in (0x20, 0x21) and len(d) >= 13:
+            cell, area = struct.unpack_from('<I', d, 6)[0], struct.unpack_from('<H', d, 11)[0]
+            if cell and area:
+                lte_cell = (area, cell)
     elif (g, i) == (0x0d, 0x09) and d and d[0] in auto_cids:
         auto_pos, auto_good = auto_cids.pop(d[0])[1], True
     elif (g, i) == (0x0d, 0x10) and len(d) >= 3 and d[1] != 1:
@@ -574,6 +580,7 @@ def sms_notify(conn):
 radio_wait = None       # (conn, wanted phone state, mseq, deadline)
 screen = None
 last_signal = None
+lte_cell = None         # (tracking area, cell) on LTE, from the last registration notice
 plmn = None             # the network's code, from its registration (0803)
 operator = None         # (network code, name)
 
@@ -1019,6 +1026,8 @@ def command(conn, line):
             return radio_set(conn, w[1] == 'on')
         elif w == ['signal']:
             return reply(conn, 'none' if last_signal is None else str(last_signal))
+        elif w == ['cell']:
+            return reply(conn, 'lte %x %x' % lte_cell if lte_cell else 'none')
         elif w == ['operator']:
             return reply(conn, operator[1] if operator and operator[0] == plmn else 'none')
         elif w == ['ussd', 'cancel']:
