@@ -1,0 +1,110 @@
+From 5bcbf041e6f4621c223e4b55cc37f977f5ea8337 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 27 Dec 2026 21:56:59 +0000
+Subject: [PATCH 158/161] PM / devfreq: exynos-bus: don't drop to the lowest
+ rate while probing
+
+A bus that only follows interconnect requests uses the powersave governor,
+which sets the lowest rate as soon as the devfreq device is added. The
+interconnect provider, whose first request is for the highest rate, comes
+after that. So the memory went 1794 -> 208 -> 1794 MHz within milliseconds
+at boot, with the big CPUs at 1469 MHz, for which the chip's own table
+(ECT, MINLOCK) wants at least 676 MHz of memory.
+
+Hold the present rate until the provider has its request in place, and
+start that request at the highest rate.
+
+Two Note 8s stopped at just this point of the boot. One of them boots with
+its memory clock pinned, which avoids this drop too. This patch hasn't been
+tried on a Note 8.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/devfreq/exynos-bus.c          | 21 ++++++++++++++++++++-
+ drivers/interconnect/samsung/exynos.c | 10 +++++++---
+ 2 files changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/devfreq/exynos-bus.c b/drivers/devfreq/exynos-bus.c
+index ac110ae09..d41394d0e 100644
+--- a/drivers/devfreq/exynos-bus.c
++++ b/drivers/devfreq/exynos-bus.c
+@@ -18,6 +18,7 @@
+ #include <linux/of.h>
+ #include <linux/pm_opp.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_qos.h>
+ #include <linux/regulator/consumer.h>
+ 
+ #define DEFAULT_SATURATION_RATIO	40
+@@ -25,6 +26,7 @@
+ struct exynos_bus {
+ 	struct device *dev;
+ 	struct platform_device *icc_pdev;
++	struct dev_pm_qos_request boot_req;
+ 
+ 	struct devfreq *devfreq;
+ 	struct devfreq_event_dev **edev;
+@@ -379,15 +381,29 @@ static int exynos_bus_profile_init_requests(struct exynos_bus *bus,
+ 					    struct devfreq_dev_profile *profile)
+ {
+ 	struct device *dev = bus->dev;
++	int ret;
+ 
+ 	profile->target = exynos_bus_target;
+ 	profile->exit = exynos_bus_passive_exit;
+ 
++	/*
++	 * The governor sets the lowest rate at once, while the CPUs already run
++	 * and nothing could ask for more yet. Stay at the present rate until
++	 * the interconnect provider holds the bus: exynos_bus_probe().
++	 */
++	ret = dev_pm_qos_add_request(dev, &bus->boot_req,
++				     DEV_PM_QOS_MIN_FREQUENCY,
++				     DIV_ROUND_UP(bus->curr_freq, 1000));
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "failed to hold the bus rate\n");
++
+ 	bus->devfreq = devm_devfreq_add_device(dev, profile,
+ 					       DEVFREQ_GOV_POWERSAVE, NULL);
+-	if (IS_ERR(bus->devfreq))
++	if (IS_ERR(bus->devfreq)) {
++		dev_pm_qos_remove_request(&bus->boot_req);
+ 		return dev_err_probe(dev, PTR_ERR(bus->devfreq),
+ 				     "failed to add devfreq device\n");
++	}
+ 
+ 	return 0;
+ }
+@@ -451,6 +467,9 @@ static int exynos_bus_probe(struct platform_device *pdev)
+ 		bus->icc_pdev = platform_device_register_data(
+ 						dev, "exynos-generic-icc",
+ 						PLATFORM_DEVID_AUTO, NULL, 0);
++		/* its driver starts with a request for the highest rate */
++		if (dev_pm_qos_request_active(&bus->boot_req))
++			dev_pm_qos_remove_request(&bus->boot_req);
+ 
+ 		if (IS_ERR(bus->icc_pdev)) {
+ 			ret = PTR_ERR(bus->icc_pdev);
+diff --git a/drivers/interconnect/samsung/exynos.c b/drivers/interconnect/samsung/exynos.c
+index 47d433b2e..de5107744 100644
+--- a/drivers/interconnect/samsung/exynos.c
++++ b/drivers/interconnect/samsung/exynos.c
+@@ -163,11 +163,15 @@ static int exynos_generic_icc_probe(struct platform_device *pdev)
+ 		priv->bus_clk_ratio = EXYNOS_ICC_DEFAULT_BUS_CLK_RATIO;
+ 
+ 	/*
+-	 * Register a PM QoS request for the parent (devfreq) device. Adding the
+-	 * node already sets its initial bandwidth, which updates the request.
++	 * Register a PM QoS request for the parent (devfreq) device. It starts
++	 * at the highest rate, like the node's initial bandwidth: that is only
++	 * applied by the work item, too late to keep the bus from dropping to
++	 * its lowest rate in between.
+ 	 */
++	priv->min_freq = S32_MAX;
+ 	ret = dev_pm_qos_add_request(bus_dev, &priv->qos_req,
+-				     DEV_PM_QOS_MIN_FREQUENCY, 0);
++				     DEV_PM_QOS_MIN_FREQUENCY,
++				     priv->min_freq);
+ 	if (ret < 0) {
+ 		icc_node_destroy(pdev->id);
+ 		return ret;

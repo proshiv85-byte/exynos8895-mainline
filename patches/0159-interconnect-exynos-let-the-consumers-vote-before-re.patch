@@ -1,0 +1,87 @@
+From 4b6f39050b8bec105760d0c2abb0ef24b77f4eb5 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 14:37:22 +0000
+Subject: [PATCH 159/161] interconnect: exynos: let the consumers vote before
+ releasing the bus
+
+The provider's device has no firmware node, so sync_state comes right
+after its probe. The initial bandwidth is dropped then and the bus falls
+to its lowest rate until the first consumer asks for more: on a Galaxy S8
+the memory went from 1794 to 286 MHz for 116 ms while the CPUs were
+already running at up to 1469 MHz, for which the vendor's tables want at
+least 676 MHz.
+
+Wait ten seconds before dropping it.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/interconnect/samsung/exynos.c | 29 ++++++++++++++++++++++++++-
+ 1 file changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/interconnect/samsung/exynos.c b/drivers/interconnect/samsung/exynos.c
+index de5107744..47c425b05 100644
+--- a/drivers/interconnect/samsung/exynos.c
++++ b/drivers/interconnect/samsung/exynos.c
+@@ -27,6 +27,7 @@ struct exynos_icc_priv {
+ 
+ 	struct dev_pm_qos_request qos_req;
+ 	struct work_struct qos_work;
++	struct delayed_work sync_work;
+ 	s32 min_freq;
+ 	u32 bus_clk_ratio;
+ };
+@@ -113,12 +114,37 @@ static void exynos_generic_icc_remove(struct platform_device *pdev)
+ {
+ 	struct exynos_icc_priv *priv = platform_get_drvdata(pdev);
+ 
++	cancel_delayed_work_sync(&priv->sync_work);
+ 	icc_provider_deregister(&priv->provider);
+ 	icc_nodes_remove(&priv->provider);
+ 	cancel_work_sync(&priv->qos_work);
+ 	dev_pm_qos_remove_request(&priv->qos_req);
+ }
+ 
++/*
++ * The provider is a child device without a firmware node, so the driver core
++ * knows none of its consumers and calls sync_state right after the probe.
++ * Dropping the initial bandwidth then takes the bus to its lowest rate until
++ * the CPUs and the display make their first request. Give them time for it.
++ */
++#define EXYNOS_ICC_SYNC_DELAY	(10 * HZ)
++
++static void exynos_icc_sync_work(struct work_struct *work)
++{
++	struct exynos_icc_priv *priv = container_of(to_delayed_work(work),
++						    struct exynos_icc_priv,
++						    sync_work);
++
++	icc_sync_state(priv->dev);
++}
++
++static void exynos_generic_icc_sync_state(struct device *dev)
++{
++	struct exynos_icc_priv *priv = dev_get_drvdata(dev);
++
++	schedule_delayed_work(&priv->sync_work, EXYNOS_ICC_SYNC_DELAY);
++}
++
+ static int exynos_generic_icc_probe(struct platform_device *pdev)
+ {
+ 	struct device *bus_dev = pdev->dev.parent;
+@@ -133,6 +159,7 @@ static int exynos_generic_icc_probe(struct platform_device *pdev)
+ 
+ 	priv->dev = &pdev->dev;
+ 	INIT_WORK(&priv->qos_work, exynos_icc_qos_work);
++	INIT_DELAYED_WORK(&priv->sync_work, exynos_icc_sync_work);
+ 	platform_set_drvdata(pdev, priv);
+ 
+ 	provider = &priv->provider;
+@@ -208,7 +235,7 @@ static int exynos_generic_icc_probe(struct platform_device *pdev)
+ static struct platform_driver exynos_generic_icc_driver = {
+ 	.driver = {
+ 		.name = "exynos-generic-icc",
+-		.sync_state = icc_sync_state,
++		.sync_state = exynos_generic_icc_sync_state,
+ 	},
+ 	.probe = exynos_generic_icc_probe,
+ 	.remove = exynos_generic_icc_remove,

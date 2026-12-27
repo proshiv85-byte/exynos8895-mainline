@@ -1,0 +1,44 @@
+From 5961fd497e7523da58d5bc8b0cf1c8353aa8702c Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 27 Dec 2026 21:57:00 +0000
+Subject: [PATCH 161/161] arm64: dts: exynos8895: use the vendor's lowest
+ memory level
+
+The table of memory levels came from the vendor's list, which starts at
+208 MHz. The vendor kernel never uses that one: it clips the list to the
+range the chip's own table (ECT) enables, and on a Galaxy S8 that starts
+at 286 MHz, for every chip version in the table. Drop the level.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-greatlte.dts | 1 -
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi         | 4 ----
+ 2 files changed, 5 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-greatlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-greatlte.dts
+index 87674b656..d0ff1d028 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-greatlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-greatlte.dts
+@@ -62,7 +62,6 @@ touchscreen@48 {
+  * boot rate. INT stays up with MIF, whose higher levels want a minimum INT.
+  */
+ &mif_opp_table {
+-	/delete-node/ opp-208000000;
+ 	/delete-node/ opp-286000000;
+ 	/delete-node/ opp-421000000;
+ 	/delete-node/ opp-546000000;
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index 55c44b8ac..23423d5f9 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -382,10 +382,6 @@ opp-546000000 {
+ 	mif_opp_table: opp-table-mif {
+ 		compatible = "operating-points-v2";
+ 
+-		opp-208000000 {
+-			opp-hz = /bits/ 64 <208000000>;
+-		};
+-
+ 		opp-286000000 {
+ 			opp-hz = /bits/ 64 <286000000>;
+ 		};
