@@ -15,6 +15,7 @@
 #   radio on|off            IPC_PWR_PHONE_STATE normal / low power. Replies once the
 #                           CP has done it: "ok" or "error ..."
 #   signal                  signal quality in percent, "none" if not known
+#   operator                the name the network sent, "none" without one
 #   ussd new|reply <text>   send a USSD code, or an answer in an open session.
 #                           Replies with the network's answer: "<m> <text in hex
 #                           UTF-8>", m as in 3GPP TS 27.007 +CUSD (1: it expects a
@@ -570,6 +571,8 @@ def sms_notify(conn):
 radio_wait = None       # (conn, wanted phone state, mseq, deadline)
 screen = None
 last_signal = None
+plmn = None             # the network's code, from its registration (0803)
+operator = None         # (network code, name)
 
 
 def radio_set(conn, on):
@@ -790,7 +793,7 @@ def sms_delete(ids):
 
 # ------------------------------------------------------------ IPC input
 def ipc_input(b):
-    global sms_smsc, last_signal
+    global sms_smsc, last_signal, plmn, operator
     if len(b) < 7:
         log('ipc short', b.hex(' '))
         return
@@ -814,6 +817,11 @@ def ipc_input(b):
         state['phone'] = d[0]
     elif (g, i) == (0x07, 0x06):              # signal
         last_signal = signal_percent(d)
+    elif (g, i) == (0x08, 0x03) and len(d) >= 9:    # serving network
+        plmn = d[3:9]
+    elif (g, i) == (0x08, 0x0c) and len(d) > 5:     # network name: the full one, zero-terminated
+        name = d[5:].split(b'\0')[0].decode('ascii', errors='replace')
+        operator = (plmn, name) if name and name.isprintable() and '\ufffd' not in name else None
     elif (g, i) == (0x02, 0x05) and len(d) >= 4:    # voice call status
         # type, call id, ?, status, ?, end cause
         cid, st = d[1], CALL_STATES.get(d[3], 'state %d' % d[3])
@@ -974,6 +982,8 @@ def command(conn, line):
             return radio_set(conn, w[1] == 'on')
         elif w == ['signal']:
             return reply(conn, 'none' if last_signal is None else str(last_signal))
+        elif w == ['operator']:
+            return reply(conn, operator[1] if operator and operator[0] == plmn else 'none')
         elif w == ['ussd', 'cancel']:
             s = ipc_send(msg_ussd(3))
             if ussd_wait:

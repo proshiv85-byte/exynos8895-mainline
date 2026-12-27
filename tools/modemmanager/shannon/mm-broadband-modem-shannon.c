@@ -36,22 +36,26 @@
 #include "mm-sms-part-3gpp.h"
 #include "mm-sms-shannon.h"
 #include "mm-modem-helpers.h"
+#include "mm-iface-modem-3gpp.h"
 #include "mm-iface-modem-3gpp-ussd.h"
 #include "mm-broadband-modem-shannon.h"
 
 static void iface_modem_init (MMIfaceModemInterface *iface);
 static void iface_modem_voice_init (MMIfaceModemVoiceInterface *iface);
 static void iface_modem_messaging_init (MMIfaceModemMessagingInterface *iface);
+static void iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface);
 static void iface_modem_3gpp_ussd_init (MMIfaceModem3gppUssdInterface *iface);
 
 G_DEFINE_TYPE_EXTENDED (MMBroadbandModemShannon, mm_broadband_modem_shannon, MM_TYPE_BROADBAND_MODEM, 0,
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init)
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, iface_modem_voice_init)
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_MESSAGING, iface_modem_messaging_init)
+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP, iface_modem_3gpp_init)
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP_USSD, iface_modem_3gpp_ussd_init))
 
 static MMIfaceModemInterface          *iface_modem_parent;
 static MMIfaceModemMessagingInterface *iface_modem_messaging_parent;
+static MMIfaceModem3gppInterface      *iface_modem_3gpp_parent;
 
 /*****************************************************************************/
 /* Ports: drop the CP's extra lines */
@@ -81,6 +85,36 @@ setup_ports (MMBroadbandModem *self)
                                                        NULL, NULL, NULL);
         mm_port_serial_at_add_unsolicited_msg_handler (ports[i], connect,
                                                        NULL, NULL, NULL);
+    }
+}
+
+/*****************************************************************************/
+/* Registration: drop the empty 2G/3G reports on LTE */
+
+static void
+setup_unsolicited_registration_events (MMIfaceModem3gpp    *self,
+                                       GAsyncReadyCallback  callback,
+                                       gpointer             user_data)
+{
+    g_autoptr(GRegex)  no_cs = NULL;
+    MMPortSerialAt    *ports[2];
+    guint              i;
+
+    iface_modem_3gpp_parent->setup_unsolicited_registration_events (self, callback, user_data);
+
+    /* On LTE the CP reports the 2G/3G side at every cell change, as idle or
+     * searching but with LTE (7) as the access technology and no cell:
+     * "+CGREG: 2,0000,0000,7,0000". Taken for the LTE registration, it
+     * leaves the modem "searching". +CEREG has the real state. */
+    no_cs = g_regex_new ("\\r\\n\\+CG?REG:\\s*[02],\"?0000\"?,\"?0000\"?,7(?:,\"?[0-9A-F]+\"?)?\\r\\n",
+                         G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    /* The last handler added sees a message first: after the parent's, which
+     * are set by now */
+    ports[0] = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
+    ports[1] = mm_base_modem_peek_port_secondary (MM_BASE_MODEM (self));
+    for (i = 0; i < G_N_ELEMENTS (ports); i++) {
+        if (ports[i])
+            mm_port_serial_at_add_unsolicited_msg_handler (ports[i], no_cs, NULL, NULL, NULL);
     }
 }
 
@@ -520,6 +554,62 @@ ussd_cancel (MMIfaceModem3gppUssd *self,
 }
 
 /*****************************************************************************/
+/* Operator name: the CP sends it, but answers +COPS with the code on LTE */
+
+static gchar *
+load_operator_name_finish (MMIfaceModem3gpp  *self,
+                           GAsyncResult      *res,
+                           GError           **error)
+{
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
+static void
+parent_operator_name_ready (MMIfaceModem3gpp *self,
+                            GAsyncResult     *res,
+                            GTask            *task)
+{
+    GError *error = NULL;
+    gchar  *name;
+
+    name = iface_modem_3gpp_parent->load_operator_name_finish (self, res, &error);
+    if (name)
+        g_task_return_pointer (task, name, g_free);
+    else
+        g_task_return_error (task, error);
+    g_object_unref (task);
+}
+
+static void
+operator_ready (MMIfaceModem3gpp *self,
+                GAsyncResult     *res,
+                GTask            *task)
+{
+    g_autofree gchar *reply = NULL;
+
+    /* without a name, or with an older shannond: +COPS */
+    reply = shannond_request_finish (res, NULL);
+    if (reply && *reply && !g_str_equal (reply, "none")) {
+        g_task_return_pointer (task, g_steal_pointer (&reply), g_free);
+        g_object_unref (task);
+        return;
+    }
+    iface_modem_3gpp_parent->load_operator_name (self,
+                                                 (GAsyncReadyCallback) parent_operator_name_ready,
+                                                 task);
+}
+
+static void
+load_operator_name (MMIfaceModem3gpp    *self,
+                    GAsyncReadyCallback  callback,
+                    gpointer             user_data)
+{
+    shannond_request_async (self, g_strdup ("operator"), 10,
+                            (GAsyncReadyCallback) operator_ready,
+                            g_task_new (self, NULL, callback, user_data));
+}
+
+/*****************************************************************************/
 /* Voice: supported, with +CLCC call state updates */
 
 static gboolean
@@ -913,6 +1003,16 @@ iface_modem_init (MMIfaceModemInterface *iface)
     iface->load_signal_quality_finish = load_signal_quality_finish;
     iface->create_bearer = create_bearer;
     iface->create_bearer_finish = create_bearer_finish;
+}
+
+static void
+iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface)
+{
+    iface_modem_3gpp_parent = g_type_interface_peek_parent (iface);
+
+    iface->setup_unsolicited_registration_events = setup_unsolicited_registration_events;
+    iface->load_operator_name = load_operator_name;
+    iface->load_operator_name_finish = load_operator_name_finish;
 }
 
 static void
