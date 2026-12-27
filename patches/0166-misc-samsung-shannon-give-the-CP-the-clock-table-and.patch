@@ -1,0 +1,151 @@
+From cf3075898fc3de780d2717a79eada8ef7cdcf35d Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 15:49:41 +0000
+Subject: [PATCH 166/168] misc: samsung-shannon: give the CP the clock table
+ and the panel type
+
+The CP can ask for minimum CPU, memory and bus rates by level number, and
+finds the levels in a table that Samsung's driver writes to the shared
+memory before INIT_END. Without the table it has never asked for any. Write
+the one the vendor kernel logs on the Galaxy S8. The requests are still only
+counted and logged.
+
+Send the panel type the vendor kernel sends (0x11), and stop treating
+NV_REBUILDING as a crash: it took the AT port away for good.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/misc/samsung-shannon.c | 83 ++++++++++++++++++++++++++++------
+ 1 file changed, 70 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/misc/samsung-shannon.c b/drivers/misc/samsung-shannon.c
+index 658204973..70194b883 100644
+--- a/drivers/misc/samsung-shannon.c
++++ b/drivers/misc/samsung-shannon.c
+@@ -164,6 +164,7 @@
+ #define LEG_RAW_TX_TAIL		0x1c
+ #define LEG_RAW_RX_HEAD		0x20
+ #define LEG_RAW_RX_TAIL		0x24
++#define LEG_CLK_TABLE		0x28	/* clock levels, for the CP's requests */
+ #define LEG_RAW_TX_BUFF		12288
+ #define LEG_RAW_TX_SIZE		2084864
+ #define LEG_RAW_RX_BUFF		(LEG_RAW_TX_BUFF + LEG_RAW_TX_SIZE)
+@@ -784,6 +785,68 @@ static void legacy_reset(struct shannon *shn)
+ 
+ static void sbd_init(struct shannon *shn);
+ 
++/*
++ * The CP asks for clock floors by level: 1 is the lowest rate in these lists,
++ * in kHz. They have to match the firmware's (ECT) tables, also for levels that
++ * Linux doesn't use.
++ */
++static const u32 clk_big[] = {
++	741000, 858000, 962000, 1066000, 1170000, 1261000, 1469000, 1703000,
++	1807000, 1937000, 2002000, 2158000, 2314000, 2496000, 2574000, 2652000,
++	2704000, 2808000,
++};
++
++static const u32 clk_little[] = {
++	455000, 598000, 715000, 832000, 949000, 1053000, 1248000, 1456000,
++	1690000, 1794000, 1898000, 2002000,
++};
++
++static const u32 clk_mif[] = {
++	208000, 286000, 421000, 546000, 676000, 845000, 1014000, 1352000,
++	1540000, 1794000, 2002000, 2093000,
++};
++
++static const u32 clk_int[] = {
++	107000, 178000, 267000, 333000, 400000, 533000, 667000,
++};
++
++static const struct {
++	char name[4];
++	const u32 *khz;
++	u32 num;
++} clk_tables[] = {
++	{ "CL0", clk_big, ARRAY_SIZE(clk_big) },
++	{ "CL1", clk_little, ARRAY_SIZE(clk_little) },
++	{ "MIF", clk_mif, ARRAY_SIZE(clk_mif) },
++	{ "INT", clk_int, ARRAY_SIZE(clk_int) },
++};
++
++/* version, number of tables, {name, length} of each, then all the rates */
++static void write_clk_table(struct shannon *shn)
++{
++	u8 *p = shn->ipc + LEG_CLK_TABLE;
++	int i, j;
++
++	memcpy(p, "CT0", 4);
++	writel(ARRAY_SIZE(clk_tables), p + 4);
++	p += 8;
++	for (i = 0; i < ARRAY_SIZE(clk_tables); i++, p += 8) {
++		memcpy(p, clk_tables[i].name, 4);
++		writel(clk_tables[i].num, p + 4);
++	}
++	for (i = 0; i < ARRAY_SIZE(clk_tables); i++)
++		for (j = 0; j < clk_tables[i].num; j++, p += 4)
++			writel(clk_tables[i].khz[j], p);
++}
++
++static void send_init_end(struct shannon *shn)
++{
++	write_clk_table(shn);
++	dev_info(shn->dev, "INIT_END -> CP\n");
++	send_cmd(shn, CMD_INIT_END);
++	shn->boot_done = true;
++}
++
+ static void cmd_handler(struct shannon *shn, u16 cmd)
+ {
+ 	switch (cmd) {
+@@ -808,11 +871,8 @@ static void cmd_handler(struct shannon *shn, u16 cmd)
+ 			shn->ipc_up = true;
+ 			complete_all(&shn->init_cmpl);
+ 		}
+-		if (rild_ready(shn)) {
+-			dev_info(shn->dev, "INIT_END -> CP\n");
+-			send_cmd(shn, CMD_INIT_END);
+-			shn->boot_done = true;
+-		}
++		if (rild_ready(shn))
++			send_init_end(shn);
+ 		break;
+ 	case CMD_CRASH_RESET:
+ 		dev_err(shn->dev, "CP: CRASH_RESET\n");
+@@ -825,8 +885,8 @@ static void cmd_handler(struct shannon *shn, u16 cmd)
+ 		shn_set_state(shn, STATE_CRASH_EXIT);
+ 		break;
+ 	case CMD_NV_REBUILDING:
++		/* not a failure: the CP stays up */
+ 		dev_warn(shn->dev, "CP: NV_REBUILDING\n");
+-		shn_set_state(shn, STATE_NV_REBUILDING);
+ 		break;
+ 	default:
+ 		dev_info(shn->dev, "CP: command %#x\n", cmd);
+@@ -1422,9 +1482,9 @@ static int shn_modem_on(struct shannon *shn)
+ 		    FIELD_PREP(AP_SYS_REV, shn->hw_rev));
+ 	/* single SIM */
+ 	mbox_update(shn, MBX_AP2CP_STATUS, AP_DS_DET, FIELD_PREP(AP_DS_DET, 0));
+-	/* display connected, panel ID 0 */
++	/* display connected (bit 4), low half of the panel's ID1, 0xd1 */
+ 	mbox_update(shn, MBX_AP2CP_STATUS, AP_DEVICE_TYPE,
+-		    FIELD_PREP(AP_DEVICE_TYPE, 0x10));
++		    FIELD_PREP(AP_DEVICE_TYPE, 0x11));
+ 	mbox_update(shn, MBX_AP2CP_STATUS, AP_PDA_ACTIVE, AP_PDA_ACTIVE);
+ 
+ 	ret = cp_get_power_status(shn);
+@@ -1677,11 +1737,8 @@ static int iod_open(struct inode *inode, struct file *filp)
+ 		 current->comm, atomic_read(&iod->opened));
+ 
+ 	if ((sipc5_fmt_ch(ch) || sipc5_rfs_ch(ch)) && shn->ipc_up &&
+-	    !shn->boot_done && rild_ready(shn)) {
+-		dev_info(shn->dev, "INIT_END -> CP\n");
+-		send_cmd(shn, CMD_INIT_END);
+-		shn->boot_done = true;
+-	}
++	    !shn->boot_done && rild_ready(shn))
++		send_init_end(shn);
+ 	return 0;
+ }
+ 

@@ -1,0 +1,91 @@
+From eb60dc9251e204176e0c8568d608021338215658 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 15:52:58 +0000
+Subject: [PATCH 167/168] misc: samsung-shannon: stop the queue while the
+ uplink ring is full
+
+A full uplink ring dropped the packet, as if the network had lost it. Stop
+the network queues instead and look every few milliseconds whether the CP
+has made room, as Samsung's driver does with a 1 ms timer.
+
+Tested on a Galaxy S8 with the ring filled on purpose: 232 of 2200 packets
+dropped before, none now.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/misc/samsung-shannon.c | 33 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/misc/samsung-shannon.c b/drivers/misc/samsung-shannon.c
+index 70194b883..d2b3eadee 100644
+--- a/drivers/misc/samsung-shannon.c
++++ b/drivers/misc/samsung-shannon.c
+@@ -398,6 +398,7 @@ struct shannon {
+ 	unsigned int desc_alloc, buff_alloc;
+ 	struct dentry *debugfs;
+ 	struct work_struct wwan_work;	/* AT port while the CP is online */
++	struct delayed_work tx_work;	/* restarts the net queues */
+ 
+ 	struct wakeup_source *cp_ws;	/* the CP keeps the system awake */
+ 	bool irq_wake;			/* armed for this suspend */
+@@ -1933,8 +1934,11 @@ static netdev_tx_t shn_net_xmit(struct sk_buff *skb, struct net_device *ndev)
+ 	rb = &shn->links[shn->ch2link[QOS_NORMAL]].rb[UL];
+ 	ret = sbd_tx(shn, rb, skb->data, skb->len, iod->desc->ch);
+ 	if (ret == -ENOSPC) {
++		/* the CP doesn't tell when it has made room: look again soon */
+ 		ndev->stats.tx_fifo_errors++;
+-		goto drop;
++		netif_stop_queue(ndev);
++		mod_delayed_work(system_highpri_wq, &shn->tx_work, 1);
++		return NETDEV_TX_BUSY;
+ 	}
+ 	if (ret < 0)
+ 		goto drop;
+@@ -1948,6 +1952,31 @@ static netdev_tx_t shn_net_xmit(struct sk_buff *skb, struct net_device *ndev)
+ 	return NETDEV_TX_OK;
+ }
+ 
++static void shn_tx_work(struct work_struct *work)
++{
++	struct shannon *shn = container_of(to_delayed_work(work),
++					   struct shannon, tx_work);
++	struct shn_rb *rb;
++	unsigned int in, out;
++	int i;
++
++	if (shn->state == STATE_ONLINE && shn->sbd_active &&
++	    shn->ch2link[QOS_NORMAL] < shn->num_links) {
++		rb = &shn->links[shn->ch2link[QOS_NORMAL]].rb[UL];
++		in = le16_to_cpu(READ_ONCE(*rb->wp));
++		out = le16_to_cpu(READ_ONCE(*rb->rp));
++		if (in < rb->len && out < rb->len &&
++		    circ_space(rb->len, in, out) < rb->len / 4) {
++			schedule_delayed_work(&shn->tx_work, 1);
++			return;
++		}
++	}
++	/* there is room, or the modem is gone and the packets are dropped */
++	for (i = 0; i < ARRAY_SIZE(shn->iods); i++)
++		if (shn->iods[i].ndev && netif_running(shn->iods[i].ndev))
++			netif_wake_queue(shn->iods[i].ndev);
++}
++
+ static int shn_net_open(struct net_device *ndev)
+ {
+ 	struct shn_netpriv *priv = netdev_priv(ndev);
+@@ -2099,6 +2128,7 @@ static void shn_unregister(struct shannon *shn)
+ 	int i;
+ 
+ 	cancel_work_sync(&shn->wwan_work);
++	disable_delayed_work_sync(&shn->tx_work);
+ 	for (i = 0; i < ARRAY_SIZE(shn->iods); i++) {
+ 		struct shn_iod *iod = &shn->iods[i];
+ 
+@@ -2278,6 +2308,7 @@ static int shn_probe(struct platform_device *pdev)
+ 		return ret;
+ 
+ 	INIT_WORK(&shn->wwan_work, shn_wwan_work);
++	INIT_DELAYED_WORK(&shn->tx_work, shn_tx_work);
+ 	ret = shn_register(shn);
+ 	if (ret)
+ 		return ret;

@@ -1,0 +1,137 @@
+From 8ac5bfd77a5e094a0b95ad5a76eb939227f37a65 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 15:23:23 +0000
+Subject: [PATCH 165/168] misc: samsung-shannon: notice every failed modem
+ start, wait on a full ring
+
+The CP failure interrupt disables itself when it fires and was disabled
+again after the start, but enabled only once at the next: a second failure
+went unnoticed. The reset request interrupt could be enabled twice. Track
+their state. Clear the failure request in the PMU and report the crash to
+user space, as Samsung's driver does.
+
+When the modem falls behind and its ring is full, wait up to about a second
+before giving up on a message.
+
+Tested on a Galaxy S8: two modem restarts, LTE again after 16 s. A failing
+start was not provoked.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/misc/samsung-shannon.c | 44 +++++++++++++++++++++++++++-------
+ 1 file changed, 35 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/misc/samsung-shannon.c b/drivers/misc/samsung-shannon.c
+index 2d4b37009..658204973 100644
+--- a/drivers/misc/samsung-shannon.c
++++ b/drivers/misc/samsung-shannon.c
+@@ -136,6 +136,7 @@
+ /* CP_CTRL_NS */
+ #define CP_PWRON			BIT(1)
+ #define CP_RESET_SET			BIT(2)
++#define CP_ACTIVE_REQ_CLR		BIT(6)
+ #define CP_RESET_REQ_CLR		BIT(8)
+ #define SWEEPER_BYPASS_DATA_EN		BIT(16)
+ /* CP_CTRL_S */
+@@ -369,6 +370,9 @@ struct shannon {
+ 	u8 *ipc;			/* IPC region */
+ 	u8 *zmb;
+ 	int irq_mbox, irq_cp_active, irq_cp_reset_req;
++	unsigned long irqs_on;		/* bits below: enabled now */
++#define SHN_CP_ACTIVE_ON	0
++#define SHN_CP_RESET_REQ_ON	1
+ 	u32 hw_rev;
+ 
+ 	spinlock_t mbox_lock;		/* mailbox read-modify-write */
+@@ -1356,13 +1360,33 @@ static irqreturn_t mbox_thread(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * The two failure interrupts switch themselves off when they fire. Keep track
++ * of it, so that each start of the modem finds them in the right state.
++ */
++static void shn_irq_on(struct shannon *shn, int irq, int bit)
++{
++	if (irq > 0 && !test_and_set_bit(bit, &shn->irqs_on))
++		enable_irq(irq);
++}
++
++static void shn_irq_off(struct shannon *shn, int irq, int bit)
++{
++	if (irq > 0 && test_and_clear_bit(bit, &shn->irqs_on))
++		disable_irq(irq);
++}
++
+ static irqreturn_t cp_active_irq(int irq, void *data)
+ {
+ 	struct shannon *shn = data;
+ 
+-	disable_irq_nosync(irq);
++	if (test_and_clear_bit(SHN_CP_ACTIVE_ON, &shn->irqs_on))
++		disable_irq_nosync(irq);
+ 	dev_err(shn->dev, "CP_ACTIVE interrupt (CP failure), state %s\n",
+ 		state_names[shn->state]);
++	cp_ctrl_update(shn, CP_CTRL_NS_SEL, 0, CP_ACTIVE_REQ_CLR);
++	shn->ipc_up = false;
++	shn_set_state(shn, STATE_CRASH_RESET);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -1370,7 +1394,8 @@ static irqreturn_t cp_reset_req_irq(int irq, void *data)
+ {
+ 	struct shannon *shn = data;
+ 
+-	disable_irq_nosync(irq);
++	if (test_and_clear_bit(SHN_CP_RESET_REQ_ON, &shn->irqs_on))
++		disable_irq_nosync(irq);
+ 	dev_err(shn->dev, "CP reset request (CP watchdog)\n");
+ 	cp_ctrl_update(shn, CP_CTRL_NS_SEL, 0, CP_RESET_REQ_CLR);
+ 	shn->ipc_up = false;
+@@ -1462,8 +1487,7 @@ static int shn_boot_on(struct shannon *shn)
+ 		usleep_range(10000, 20000);
+ 	}
+ 	dev_info(shn->dev, "boot on, CP status %u\n", cp_status(shn));
+-	if (shn->irq_cp_active > 0)
+-		enable_irq(shn->irq_cp_active);
++	shn_irq_on(shn, shn->irq_cp_active, SHN_CP_ACTIVE_ON);
+ 	return 0;
+ }
+ 
+@@ -1473,15 +1497,13 @@ static int shn_boot_off(struct shannon *shn)
+ 
+ 	ret = wait_for_completion_interruptible_timeout(&shn->init_cmpl,
+ 							15 * HZ);
+-	if (shn->irq_cp_active > 0)
+-		disable_irq(shn->irq_cp_active);
++	shn_irq_off(shn, shn->irq_cp_active, SHN_CP_ACTIVE_ON);
+ 	if (ret <= 0) {
+ 		dev_err(shn->dev, "no PHONE_START from the CP\n");
+ 		cp_print_status(shn);
+ 		return ret ? ret : -EAGAIN;
+ 	}
+-	if (shn->irq_cp_reset_req > 0)
+-		enable_irq(shn->irq_cp_reset_req);
++	shn_irq_on(shn, shn->irq_cp_reset_req, SHN_CP_RESET_REQ_ON);
+ 	shn_set_state(shn, STATE_ONLINE);
+ 	return 0;
+ }
+@@ -1736,13 +1758,17 @@ static int iod_send_frame(struct shannon *shn, struct shn_iod *iod,
+ {
+ 	struct shn_rb *rb;
+ 	u8 ch = iod->desc->ch;
++	int ret, tries = 500;
+ 
+ 	if (iod->desc->format == SHN_BOOT || iod->desc->format == SHN_DUMP)
+ 		return tx_legacy(shn, frame, len);
+ 	if (!shn->sbd_active || shn->ch2link[ch] >= shn->num_links)
+ 		return -ENODEV;
+ 	rb = &shn->links[shn->ch2link[ch]].rb[UL];
+-	return sbd_tx(shn, rb, frame, len, 0);
++	/* give a busy modem up to a second, rather than lose the message */
++	while ((ret = sbd_tx(shn, rb, frame, len, 0)) == -ENOSPC && tries--)
++		usleep_range(1000, 2000);
++	return ret;
+ }
+ 
+ /* send @count bytes of a channel's data, in as many SIPC5 frames as needed */

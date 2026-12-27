@@ -3,10 +3,11 @@
 State 2026-11-28: the CP boots on mainline, registers on LTE, and mobile data
 works on `rmnet0` (13.5 Mbit/s down, ~1 Mbit/s up on my indoor test, ping
 15–30 ms). AT commands work. Since 2026-12-14 ModemManager drives the modem (own
-plugin, see below): registration, outgoing voice calls and mobile data. Call
-audio (downlink, earpiece) works on the `wip-call-audio` kernel branch, not
-merged yet. SMS, incoming calls, the call uplink (mic), PIN entry, IMS/VoLTE
-and suspend with the CP up are untested or missing.
+plugin, see below): registration, voice calls and mobile data. Call audio
+(downlink, earpiece) works on the `wip-call-audio` kernel branch, not merged
+yet. Since 2026-12-27 also texts both ways, answering calls and suspend with
+the CP up, tested on a Galaxy S8 with an EE SIM. The call uplink (mic) on this
+kernel, PIN entry and IMS/VoLTE are untested or missing.
 
 ## Pieces
 
@@ -166,8 +167,6 @@ ABOX firmware again while the CP runs hangs the phone.
   (and `nv_data.bin.md5`)
 - call audio: from the `wip-call-audio` branch into proper code (ALSA or
   driver-side call routing), uplink test, ABOX restart for a new CP
-- incoming calls (`RING` / `+CLIP`, IPC `02 02`), SMS
-- a dialer (Plasma Dialer or GNOME Calls, not packaged on ARMtix), SMS
-  through ModemManager
+- a dialer (Plasma Dialer or GNOME Calls, not packaged on ARMtix)
 - CP crash handling (CRASH_EXIT, watchdog), suspend with the CP running
   (wakelock/status bits), DT binding and cleanup for upstream

@@ -1,0 +1,44 @@
+From 77759cf29fb1eac50fbb6e16bb2b7251fb1fe570 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 23 Dec 2026 09:13:52 +0000
+Subject: [PATCH 164/168] misc: samsung-shannon: count the CP's wake-ups
+
+When the CP's mailbox ends a system sleep, report a wakeup event, so that
+userspace can tell what woke the system. PowerDevil took these wake-ups for
+unknown ones: it turned the screen on and waited for its long idle time
+before it suspended again.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/misc/samsung-shannon.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/drivers/misc/samsung-shannon.c b/drivers/misc/samsung-shannon.c
+index e9d3b1be1..2d4b37009 100644
+--- a/drivers/misc/samsung-shannon.c
++++ b/drivers/misc/samsung-shannon.c
+@@ -1271,6 +1271,13 @@ static irqreturn_t mbox_hardirq(int irq, void *data)
+ 	writel(stat, shn->mbox + MCU_IPC_INTCR0);
+ 	stat >>= 16;
+ 
++	/*
++	 * Woken by the CP: count it, so that userspace can tell what ended
++	 * the sleep. This runs before shn_resume().
++	 */
++	if (shn->irq_wake)
++		pm_wakeup_event(shn->dev, 0);
++
+ 	spin_lock(&shn->msgq_lock);
+ 	if (stat & BIT(IRQ_CP2AP_MSG)) {
+ 		msg = mbox_get(shn, MBX_CP2AP_MSG);
+@@ -2183,6 +2190,10 @@ static int shn_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = devm_device_init_wakeup(dev);
++	if (ret)
++		return ret;
++
+ 	INIT_WORK(&shn->wwan_work, shn_wwan_work);
+ 	ret = shn_register(shn);
+ 	if (ret)
