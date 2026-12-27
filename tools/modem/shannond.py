@@ -272,18 +272,20 @@ def msgs_call_sound():
             bytes([0x09, 0x01, 0x03, 0x01, CALL_VOLUME])]     # voice volume
 
 
-call_audio_on = False
+call_sound_set = call_audio_on = False
 
 
-def call_audio(on):
-    global call_audio_on
+def call_audio(call, on):
+    """call: there is one, perhaps still ringing here; on: it needs sound"""
+    global call_sound_set, call_audio_on
+    if call and not call_sound_set:
+        for m in msgs_call_sound():
+            ipc_send(m)
+    call_sound_set = call
     if on == call_audio_on:
         return
     call_audio_on = on
     log('call audio', 'on' if on else 'off')
-    if on:
-        for m in msgs_call_sound():
-            ipc_send(m)
     if CALL_AUDIO and os.path.exists(CALL_AUDIO):
         subprocess.Popen(['sh', CALL_AUDIO, 'on' if on else 'off'],
                          stdin=subprocess.DEVNULL, stdout=LOG, stderr=LOG)
@@ -806,7 +808,9 @@ call_watchers = set()
 
 
 def calls_changed():
-    call_audio(bool(state['voice']))
+    # an incoming call has no sound until it is answered: the microphones stay off
+    call_audio(bool(state['voice']), any(st not in ('incoming', 'waiting', 'released')
+                                         for st in state['voice'].values()))
     for conn in list(call_watchers):
         try:
             conn.send(b'calls\n', socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)

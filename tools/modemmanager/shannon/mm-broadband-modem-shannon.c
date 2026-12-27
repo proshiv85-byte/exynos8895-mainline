@@ -967,6 +967,103 @@ call_accept (MMBaseCall          *self,
                               g_task_new (self, NULL, callback, user_data));
 }
 
+/* The CP answers a hang-up at once, but a call that is still being set up goes on
+ * until the phone has moved from LTE to GSM: up to 6 s seen. Until then a new
+ * call is refused. The base class marks the call as ended when this returns, so
+ * return when shannond no longer has it. */
+#define HANGUP_POLL_MS  200
+#define HANGUP_WAIT_SECS 15
+
+static gboolean hangup_poll (GTask *task);
+
+static gboolean
+call_hangup_finish (MMBaseCall    *self,
+                    GAsyncResult  *res,
+                    GError       **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+hangup_list_ready (MMIfaceModemVoice *modem,
+                   GAsyncResult      *res,
+                   GTask             *task)
+{
+    MMBaseCall        *self = g_task_get_source_object (task);
+    gint64             deadline = *(gint64 *) g_task_get_task_data (task);
+    g_autoptr(GError)  error = NULL;
+    GList             *list = NULL, *l;
+    guint              index;
+
+    if (!voice_load_call_list_finish (modem, res, &list, &error)) {
+        mm_obj_warn (self, "couldn't check that the call has ended: %s", error->message);
+        g_task_return_boolean (task, TRUE);
+        g_object_unref (task);
+        return;
+    }
+    index = mm_base_call_get_index (self);
+    for (l = list; l; l = g_list_next (l))
+        if (!index || ((MMCallInfo *) l->data)->index == index)
+            break;
+    mm_3gpp_call_info_list_free (list);
+
+    if (l && g_get_monotonic_time () < deadline) {
+        g_timeout_add (HANGUP_POLL_MS, G_SOURCE_FUNC (hangup_poll), task);
+        return;
+    }
+    if (l)
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                 "The modem hasn't ended the call");
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static gboolean
+hangup_poll (GTask *task)
+{
+    g_autoptr(MMBaseModem) modem = NULL;
+
+    g_object_get (g_task_get_source_object (task), MM_BASE_CALL_MODEM, &modem, NULL);
+    if (!modem) {
+        g_task_return_boolean (task, TRUE);
+        g_object_unref (task);
+        return G_SOURCE_REMOVE;
+    }
+    voice_load_call_list (MM_IFACE_MODEM_VOICE (modem),
+                          (GAsyncReadyCallback) hangup_list_ready, task);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+parent_hangup_ready (MMBaseCall   *self,
+                     GAsyncResult *res,
+                     GTask        *task)
+{
+    g_autoptr(GError) error = NULL;
+
+    /* Refused or no answer: the call may go on, so look in this case too */
+    if (!MM_BASE_CALL_CLASS (mm_call_shannon_parent_class)->hangup_finish (self, res, &error))
+        mm_obj_warn (self, "the modem didn't accept the hang-up: %s", error->message);
+    hangup_poll (task);
+}
+
+static void
+call_hangup (MMBaseCall          *self,
+             GAsyncReadyCallback  callback,
+             gpointer             user_data)
+{
+    GTask  *task;
+    gint64 *deadline;
+
+    task = g_task_new (self, NULL, callback, user_data);
+    deadline = g_new (gint64, 1);
+    *deadline = g_get_monotonic_time () + HANGUP_WAIT_SECS * G_USEC_PER_SEC;
+    g_task_set_task_data (task, deadline, g_free);
+    MM_BASE_CALL_CLASS (mm_call_shannon_parent_class)->hangup (
+        self, (GAsyncReadyCallback) parent_hangup_ready, task);
+}
+
 static void
 mm_call_shannon_init (MMCallShannon *self)
 {
@@ -977,6 +1074,8 @@ mm_call_shannon_class_init (MMCallShannonClass *klass)
 {
     klass->accept = call_accept;
     klass->accept_finish = call_accept_finish;
+    klass->hangup = call_hangup;
+    klass->hangup_finish = call_hangup_finish;
 }
 
 static MMBaseCall *
