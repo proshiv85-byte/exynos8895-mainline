@@ -80,9 +80,12 @@ CALL_AUDIO = os.environ.get('CALL_AUDIO', os.path.join(os.path.dirname(os.path.a
 # the display's DPMS state, to tell the CP when the screen is off (empty: don't)
 SCREEN = os.environ.get('SCREEN', '/sys/class/drm/card0-DSI-1/dpms')
 t0 = time.time()
-state = {'sim': None, 'phone': None, 'calls': {}, 'voice': {}, 'voice_dir': {}, 'clip': None}
-# IPC call status values (libsamsung-ipc names; 1, 3 and 4 seen so far)
-CALL_STATES = {1: 'dialing', 2: 'alerting', 3: 'connected', 4: 'released'}
+state = {'sim': None, 'phone': None, 'calls': {}, 'voice': {}, 'voice_dir': {}, 'voice_num': {}, 'clip': None}
+# IPC call status values (1, 3, 4 and 5 seen; 2 from libsamsung-ipc)
+CALL_STATES = {1: 'dialing', 2: 'alerting', 3: 'connected', 4: 'released', 5: 'alerting'}
+CALL_NO_ID = 255    # the first status of a call dialled with ATD; one with its id follows
+# and those of the call list, as Samsung's RIL reads them
+CALL_LIST_STATES = {1: 'connected', 2: 'held', 3: 'dialing', 4: 'alerting', 5: 'incoming', 6: 'waiting'}
 
 
 def log(*a):
@@ -791,6 +794,42 @@ def sms_delete(ids):
         sms_sync_dir()
 
 
+# ------------------------------------------------------------ calls
+call_watchers = set()
+
+
+def calls_changed():
+    call_audio(bool(state['voice']))
+    for conn in list(call_watchers):
+        try:
+            conn.send(b'calls\n', socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+        except BlockingIOError:
+            pass
+        except OSError:
+            call_watchers.discard(conn)
+
+
+def call_list_input(d):
+    # count; per call: type (le16), id, direction (1: outgoing), state, in a conference,
+    # length and type of the number, number. As Samsung's RIL reads it
+    voice, way, num, i = {}, {}, {}, 1
+    for _ in range(d[0]):
+        if len(d) < i + 8 or len(d) < i + 8 + d[i + 6]:
+            return log('voice: malformed call list, %d bytes' % len(d))
+        cid, n = d[i + 2], d[i + 6]
+        if d[i + 4] in CALL_LIST_STATES:
+            voice[cid] = CALL_LIST_STATES[d[i + 4]]
+            way[cid] = 'out' if d[i + 3] == 1 else 'in'
+            t = d[i + 8:i + 8 + n].decode('ascii', 'replace')
+            if d[i + 7] & 0x70 == 0x10 and t[:1] != '+':
+                t = '+' + t
+            num[cid] = t if t and all(c in '+0123456789*#' for c in t) else ''
+        i += 8 + n
+    if (voice, way, num) != (state['voice'], state['voice_dir'], state['voice_num']):
+        state['voice'], state['voice_dir'], state['voice_num'] = voice, way, num
+        calls_changed()
+
+
 # ------------------------------------------------------------ IPC input
 def ipc_input(b):
     global sms_smsc, last_signal, plmn, operator
@@ -802,7 +841,8 @@ def ipc_input(b):
     if (g, i) == (0x04, 0x02):                # a text: its content stays out of the log
         log('ipc 0402 t%d mseq %d aseq %d: %s ...' % (ty, ms, a, d[:6].hex(' ')))
         return sms_input(d)
-    if (g, i) in ((0x0a, 0x02), (0x0c, 0x08)):      # the IMSI, USSD (balances)
+    if (g, i) in ((0x0a, 0x02), (0x0c, 0x08), (0x02, 0x06), (0x02, 0x02), (0x0c, 0x06)):
+        # the IMSI, USSD (balances), callers
         log('ipc %02x%02x t%d mseq %d aseq %d: ...' % (g, i, ty, ms, a))
     else:
         log('ipc %02x%02x t%d mseq %d aseq %d: %s' % (g, i, ty, ms, a, d[:72].hex(' ')))
@@ -823,28 +863,25 @@ def ipc_input(b):
         name = d[5:].split(b'\0')[0].decode('ascii', errors='replace')
         operator = (plmn, name) if name and name.isprintable() and '\ufffd' not in name else None
     elif (g, i) == (0x02, 0x05) and len(d) >= 4:    # voice call status
-        # type, call id, ?, status, ?, end cause
-        cid, st = d[1], CALL_STATES.get(d[3], 'state %d' % d[3])
+        # type (le16: 0x0100 voice, 0x0700 emergency), call id, status, two bytes of end cause
+        cid, st = d[2], CALL_STATES.get(d[3], 'state %d' % d[3])
         cause = d[5] if len(d) > 5 else 0
         log('voice call %d: %s%s' % (cid, st, ' (cause %d)' % cause if cause else ''))
-        if cid == 0:
-            if st != 'released':
-                call_audio(True)    # before the CP has given the call an id
-        elif st == 'released':
-            state['voice'].pop(cid, None)
-            state['voice_dir'].pop(cid, None)
+        if cid == CALL_NO_ID:
+            return
+        if st == 'released':
+            for k in ('voice', 'voice_dir', 'voice_num'):
+                state[k].pop(cid, None)
         else:
             state['voice'][cid] = st
             state['voice_dir'].setdefault(cid, 'out')
-            call_audio(True)
-        if not state['voice'] and st == 'released':
-            call_audio(False)
-    elif (g, i) == (0x02, 0x02):                 # incoming call
-        log('voice incoming call (IPC):', d[:32].hex(' '))
-        cid = d[1] if len(d) > 1 else 0
-        state['voice'][cid] = 'incoming'
-        state['voice_dir'][cid] = 'in'
-        call_audio(True)
+        calls_changed()
+        ipc_send(bytes([0x02, 0x06, 0x02]))     # the list has the numbers and the other calls
+    elif (g, i) == (0x02, 0x02):                 # incoming call: the list says which
+        log('voice incoming call')
+        ipc_send(bytes([0x02, 0x06, 0x02]))
+    elif (g, i) == (0x02, 0x06) and ty == 2 and d:
+        call_list_input(d)
     elif (g, i) == (0x0d, 0x09) and len(d) >= 15:   # GPRS IP configuration
         cid, ip = d[0], '.'.join(str(x) for x in d[3:7])
         dns = ['.'.join(str(x) for x in d[7:11]), '.'.join(str(x) for x in d[11:15])]
@@ -939,7 +976,7 @@ def at_input(b):
                 t = line.decode(errors='replace').strip()
                 log('at unsolicited:', t)
                 if t == 'RING' or t.startswith('+CRING'):
-                    log('voice ringing, from %s' % state['clip'])
+                    log('voice ringing')
                 elif t.startswith('+CLIP:'):
                     state['clip'] = t.split('"')[1] if '"' in t else t[6:].strip()
         at_buf = b''
@@ -1020,8 +1057,13 @@ def command(conn, line):
             if w[1] == 'down' and state['calls'].pop(cid, None):
                 subprocess.run(['ip', 'addr', 'flush', 'dev', 'rmnet%d' % (cid - 1)])
         elif w[0] == 'calls':
-            # the voice calls for ModemManager: "<id> <in|out> <state>"
-            return reply(conn, '\n'.join('%d %s %s' % (c, state['voice_dir'].get(c, 'out'), st)
+            # the voice calls for ModemManager: "<id> <in|out> <state> [<number>]", with
+            # ids from 1: the CP's start at 0, which ModemManager takes for no id
+            if w[1:] == ['watch']:
+                call_watchers.add(conn)
+                return calls_changed()
+            return reply(conn, '\n'.join(('%d %s %s %s' % (c + 1, state['voice_dir'].get(c, 'out'), st,
+                                                           state['voice_num'].get(c, ''))).rstrip()
                                          for c, st in sorted(state['voice'].items())))
         elif w == ['sms', 'list']:
             return reply(conn, '\n'.join('%d %s' % (i, sms_read(i)) for i in sms_ids()))
@@ -1091,6 +1133,7 @@ while True:
             if not d:
                 del clients[f]
                 sms_watchers.discard(f)
+                call_watchers.discard(f)
                 # drop its queued AT commands (not the one already sent)
                 at_queue[1:] = [q for q in at_queue[1:] if q[0] != f]
                 sms_queue[1:] = [q for q in sms_queue[1:] if q[0] != f]

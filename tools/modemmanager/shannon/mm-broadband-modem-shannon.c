@@ -24,6 +24,7 @@
 #include <gio/gunixsocketaddress.h>
 
 #include "ModemManager.h"
+#include "mm-base-modem-at.h"
 #include "mm-log-object.h"
 #include "mm-port-serial-at.h"
 #include "mm-iface-modem.h"
@@ -60,6 +61,8 @@ static MMIfaceModem3gppInterface      *iface_modem_3gpp_parent;
 /*****************************************************************************/
 /* Ports: drop the CP's extra lines */
 
+#define CONNECT_LINE "\\r\\nCONNECT\\r\\n"
+
 static void
 setup_ports (MMBroadbandModem *self)
 {
@@ -74,7 +77,7 @@ setup_ports (MMBroadbandModem *self)
     clir = g_regex_new ("\\r\\nCLIR:\\s*\\d+\\r\\n",
                         G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     /* a call connected */
-    connect = g_regex_new ("\\r\\nCONNECT\\r\\n",
+    connect = g_regex_new (CONNECT_LINE,
                            G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     ports[0] = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
     ports[1] = mm_base_modem_peek_port_secondary (MM_BASE_MODEM (self));
@@ -632,7 +635,7 @@ voice_check_support (MMIfaceModemVoice   *self,
     g_object_unref (task);
 }
 
-/* shannond "calls": one "<id> <in|out> <state>" line per call */
+/* shannond "calls": one "<id> <in|out> <state> [<number>]" line per call */
 static void
 load_call_list_thread (GTask        *task,
                        gpointer      source,
@@ -646,7 +649,9 @@ load_call_list_thread (GTask        *task,
         { "dialing",   MM_CALL_STATE_DIALING },
         { "alerting",  MM_CALL_STATE_RINGING_OUT },
         { "incoming",  MM_CALL_STATE_RINGING_IN },
+        { "waiting",   MM_CALL_STATE_WAITING },
         { "connected", MM_CALL_STATE_ACTIVE },
+        { "held",      MM_CALL_STATE_HELD },
     };
     g_autofree gchar *reply = NULL;
     g_auto(GStrv)     lines = NULL;
@@ -679,6 +684,8 @@ load_call_list_thread (GTask        *task,
         info->direction = g_strcmp0 (words[1], "in") ?
                           MM_CALL_DIRECTION_OUTGOING : MM_CALL_DIRECTION_INCOMING;
         info->state = states[j].state;
+        if (words[3])
+            info->number = g_strdup (words[3]);
         list = g_list_append (list, info);
     }
     g_task_return_pointer (task, list, (GDestroyNotify) mm_3gpp_call_info_list_free);
@@ -714,17 +721,111 @@ voice_load_call_list (MMIfaceModemVoice   *self,
     g_object_unref (task);
 }
 
+static void
+call_list_ready (MMBroadbandModemShannon *self,
+                 GAsyncResult            *res,
+                 gpointer                 user_data)
+{
+    g_autoptr(GError)  error = NULL;
+    GList             *list = NULL;
+
+    if (!voice_load_call_list_finish (MM_IFACE_MODEM_VOICE (self), res, &list, &error)) {
+        mm_obj_warn (self, "couldn't load the calls: %s", error->message);
+        return;
+    }
+    mm_iface_modem_voice_report_all_calls (MM_IFACE_MODEM_VOICE (self), list);
+    mm_3gpp_call_info_list_free (list);
+}
+
+/* ATA is answered with CONNECT when the call is connected, not with OK, and
+ * setup_ports() drops that line: let it through while ATA waits. */
+#define ANSWER_TIMEOUT 15
+
+typedef MMBaseCall      MMCallShannon;
+typedef MMBaseCallClass MMCallShannonClass;
+
+GType mm_call_shannon_get_type (void);
+G_DEFINE_TYPE (MMCallShannon, mm_call_shannon, MM_TYPE_BASE_CALL)
+
+static void
+drop_connect_lines (MMBaseModem *modem,
+                    gboolean     drop)
+{
+    g_autoptr(GRegex)  connect = NULL;
+    MMPortSerialAt    *ports[2];
+    guint              i;
+
+    connect = g_regex_new (CONNECT_LINE, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    ports[0] = mm_base_modem_peek_port_primary (modem);
+    ports[1] = mm_base_modem_peek_port_secondary (modem);
+    for (i = 0; i < G_N_ELEMENTS (ports); i++) {
+        if (ports[i])
+            mm_port_serial_at_enable_unsolicited_msg_handler (ports[i], connect, drop);
+    }
+}
+
+static gboolean
+call_accept_finish (MMBaseCall    *self,
+                    GAsyncResult  *res,
+                    GError       **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+call_accept_ready (MMBaseModem  *modem,
+                   GAsyncResult *res,
+                   GTask        *task)
+{
+    GError *error = NULL;
+
+    drop_connect_lines (modem, TRUE);
+    if (!mm_base_modem_at_command_finish (modem, res, &error))
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+call_accept (MMBaseCall          *self,
+             GAsyncReadyCallback  callback,
+             gpointer             user_data)
+{
+    g_autoptr(MMBaseModem) modem = NULL;
+
+    g_object_get (self, MM_BASE_CALL_MODEM, &modem, NULL);
+    drop_connect_lines (modem, FALSE);
+    mm_base_modem_at_command (modem, "ATA", ANSWER_TIMEOUT, FALSE,
+                              (GAsyncReadyCallback) call_accept_ready,
+                              g_task_new (self, NULL, callback, user_data));
+}
+
+static void
+mm_call_shannon_init (MMCallShannon *self)
+{
+}
+
+static void
+mm_call_shannon_class_init (MMCallShannonClass *klass)
+{
+    klass->accept = call_accept;
+    klass->accept_finish = call_accept_finish;
+}
+
 static MMBaseCall *
 voice_create_call (MMIfaceModemVoice *self,
                    MMCallDirection    direction,
                    const gchar       *number)
 {
-    return mm_base_call_new (MM_BASE_MODEM (self),
-                             direction,
-                             number,
-                             TRUE,  /* skip incoming timeout */
-                             TRUE,  /* dialing->ringing supported */
-                             TRUE); /* ringing->active supported */
+    return MM_BASE_CALL (g_object_new (mm_call_shannon_get_type (),
+                                       MM_BASE_CALL_MODEM, self,
+                                       "direction",        direction,
+                                       "number",           number,
+                                       MM_BASE_CALL_SKIP_INCOMING_TIMEOUT,       TRUE,
+                                       MM_BASE_CALL_SUPPORTS_DIALING_TO_RINGING, TRUE,
+                                       MM_BASE_CALL_SUPPORTS_RINGING_TO_ACTIVE,  TRUE,
+                                       NULL));
 }
 
 /*****************************************************************************/
@@ -800,7 +901,9 @@ sms_list_update (MMBroadbandModemShannon *self)
     g_object_unref (task);
 }
 
-/* shannond "sms watch": a line at once and after every new text */
+/* shannond "sms watch" and "calls watch": a line at once and after every new
+ * text or change of a call. ModemManager's own polling stops when a call is
+ * active, and wouldn't see it end. */
 typedef struct {
     GWeakRef           modem;
     GCancellable      *cancellable;
@@ -865,6 +968,8 @@ sms_watch_line_ready (GDataInputStream *input,
     }
     if (!g_strcmp0 (line, "sms"))
         sms_list_update (self);
+    else if (!g_strcmp0 (line, "calls"))
+        voice_load_call_list (MM_IFACE_MODEM_VOICE (self), (GAsyncReadyCallback) call_list_ready, NULL);
     g_data_input_stream_read_line_async (input, G_PRIORITY_DEFAULT, watch->cancellable,
                                          (GAsyncReadyCallback) sms_watch_line_ready, watch);
 }
@@ -874,7 +979,7 @@ sms_watch_connect_ready (GSocketClient *client,
                          GAsyncResult  *res,
                          SmsWatch      *watch)
 {
-    static const gchar command[] = "sms watch\n";
+    static const gchar command[] = "sms watch\ncalls watch\n";
     g_autoptr(GError)  error = NULL;
 
     watch->connection = g_socket_client_connect_finish (client, res, &error);
