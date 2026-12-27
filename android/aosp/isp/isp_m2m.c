@@ -21,6 +21,7 @@
 #include <linux/kernel_read_file.h>
 #include <linux/kprobes.h>
 #include <linux/kthread.h>
+#include <linux/mfd/syscon.h>
 #include <linux/mm.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -29,6 +30,7 @@
 #include <linux/mtd/mtd.h>
 #include <linux/mutex.h>
 #include <linux/random.h>
+#include <linux/regmap.h>
 #include <linux/sched/clock.h>
 #include <linux/semaphore.h>
 #include <linux/slab.h>
@@ -2014,12 +2016,44 @@ static int mcsc_init(void)
 	return ret;
 }
 
+/*
+ * Nothing here switches the power domains of the camera blocks on: the
+ * bootloader leaves them on. Reading a register of a block without power is
+ * a panic, and this module loads at every boot, so make sure of it.
+ */
+static int check_power(void)
+{
+	/* STATUS registers in the PMU, 0xf = on */
+	static const struct { const char *name; u32 status; } pds[] = {
+		{ "cam", 0x4024 }, { "isphq", 0x4104 }, { "isplp", 0x4124 },
+	};
+	struct regmap *pmu = syscon_regmap_lookup_by_compatible("samsung,exynos8895-pmu");
+	u32 v;
+	int i, ret;
+
+	if (IS_ERR(pmu))
+		return PTR_ERR(pmu);
+	for (i = 0; i < ARRAY_SIZE(pds); i++) {
+		ret = regmap_read(pmu, pds[i].status, &v);
+		if (ret)
+			return ret;
+		if ((v & 0xf) != 0xf) {
+			pr_err("isp-m2m: power domain %s is off (0x%x)\n", pds[i].name, v);
+			return -ENODEV;
+		}
+	}
+	return 0;
+}
+
 static int __init isp_m2m_init(void)
 {
 	static struct boot_work bw;
 	char p[128];
 	int i, ret;
 
+	ret = check_power();
+	if (ret)
+		return ret;
 	kmm = find_init_mm();
 	if (!kmm)
 		return -ENOENT;
