@@ -1,7 +1,6 @@
 # exynos8895-mainline
 
-Mainline Linux for the **Samsung Galaxy S8, S8+ and Note 8 (Exynos 8895)**,
-made for the [ARMtix (Artix Linux) port](https://github.com/proshiv85-byte/armtix-on-s8plus).
+Mainline Linux for the **Samsung Galaxy S8, S8+ and Note 8 (Exynos 8895)**.
 One kernel and one boot image for all three: the boot shim picks the device
 tree for the phone it boots on. It is developed and tested on the **S8+
 (SM-G955F, "dream2lte")**. The [AOSP 17 build](android/aosp/README.md) also
@@ -17,7 +16,7 @@ runs on an **S8 (SM-G950F, "dreamlte")**; the **Note 8 (SM-N950F,
 
 The kernel is current mainline (7.3 and the start of the 7.4 merge window, the
 commit in [`patches/BASE`](patches/BASE)) plus the patches in [`patches/`](patches/).
-It boots the ARMtix root filesystem from the internal UFS (the USERDATA
+It boots a Linux root filesystem from the internal UFS (the USERDATA
 partition, found by its GPT name).
 
 ## Status
@@ -29,11 +28,11 @@ As tested on the S8+:
 | CPUs (8 cores), RAM (the banks S-Boot reports: 3.5 GB usable on the S8+) | works, idle cores are powered down |
 | CPU frequency scaling | works: A53 455–1690 MHz, Mongoose 741–2314 MHz, via the APM firmware (needs the DVFS plugin, see below) |
 | Memory and bus frequency scaling | works: memory 286–1794 MHz, internal bus 178–667 MHz, requested by the CPU and GPU frequencies (Samsung's tables). Much faster graphics on the S8, where the memory otherwise stayed slow; on the S8+ the bootloader leaves it at full speed, so there it lowers the idle memory clock, with sustained throughput unchanged |
-| GPU (Mali-G71 MP20) | works: `panfrost` + Mesa (OpenGL ES 3.1, OpenGL 3.1, reported as 3.3 for apps, see Rootfs notes), DVFS 260–546 MHz, sway renders on it |
+| GPU (Mali-G71 MP20) | works: `panfrost` + Mesa (OpenGL ES 3.1, OpenGL 3.1, reported as 3.3 for apps, see Rootfs notes), DVFS 260–546 MHz |
 | WiFi (BCM4361) | works: scan and connect, 2.4 + 5 GHz, via `brcmfmac` (needs the Samsung firmware, see below). Keeps its firmware and the connection through suspend; with `iw phy0 wowlan enable any`, unicast traffic (a ping) wakes the phone, broadcasts don't |
 | Thermal | works: CPU, GPU and ISP sensors, CPUs throttle at 80 °C (big) / 90 °C (little), shutdown at 115 °C; battery, charger and USB connector thermistors |
 | microSD | works: SD high-speed mode (41.6 MHz), reads ~18 MB/s, writes as fast as the card allows (~6 MB/s on mine). No UHS (1.8 V) modes yet |
-| Display | works: DRM driver (`exynosdrm`), GPU buffers flipped straight to the panel at 60 Hz; brightness (`/sys/class/backlight/panel`), screen off (`swaymsg "output * power off"`) |
+| Display | works: DRM driver (`exynosdrm`), GPU buffers flipped straight to the panel at 60 Hz; brightness (`/sys/class/backlight/panel`), screen off (DPMS) |
 | Touchscreen (STM FTS8) | works |
 | Buttons | works |
 | UFS storage | works (HS-G3, 2 lanes), verified reads/writes. The link sleeps 150 ms after the last request (`clkgate_enable` and `clkgate_delay_ms` in sysfs), about 130 mA less from the battery with the screen off |
@@ -47,7 +46,7 @@ As tested on the S8+:
 | Bluetooth | works (BCM4361 over UART1, BlueZ): pairing, A2DP headphones through PulseAudio. Needs the vendor patch file, see Rootfs notes |
 | USB host (OTG) | works through the USB-C controller (S2MM005) with 5 V from the charger (up to 1.5 A). Devices without the CC resistor (cheap USB-C gadgets) aren't detected, also not by the Samsung kernel: `echo source > /sys/class/typec/port0/port_type` forces host mode, `dual` goes back (do that before plugging in a PC or charger) |
 | Audio | headphones, loudspeaker (MAX98506 on UAIF4, [notes](notes/loudspeaker.md)) and earpiece play (ABOX with the vendor Calliope firmware, CS47L93 codec), 48 kHz; the main and the second mic record. Jack detection switches between headphones and loudspeaker; the headset mic and buttons are untested. Survives suspend (the firmware boots again on resume; suspend is refused while a stream is open). Needs the firmware, see Rootfs notes. USB audio devices work, USB mics too |
-| Flashlight | works: the rear flash LED on the S2MPB02 camera PMIC (new driver, `leds-s2mpb02`) as `/sys/class/leds/white:flash`: torch 20–240 mA through `brightness`, a 1.25 A flash through the flash LED class (`flash_strobe`, up to 500 ms); `armtix-flashlight` and a Flashlight launcher in [`rootfs`](rootfs). The camera doesn't fire it yet. The iris scanner's IR LED, on the same chip, is set up as Samsung does (out of reset it glows with the torch) but not used |
+| Flashlight | works: the rear flash LED on the S2MPB02 camera PMIC (new driver, `leds-s2mpb02`) as `/sys/class/leds/white:flash`: torch 20–240 mA through `brightness`, a 1.25 A flash through the flash LED class (`flash_strobe`, up to 500 ms); a toggle script and a Flashlight launcher are in [`rootfs`](rootfs). The camera doesn't fire it yet. The iris scanner's IR LED, on the same chip, is set up as Samsung does (out of reset it glows with the torch) but not used |
 | Vibration, notification LED | works: the MAX77865 haptic block on SoC PWM1 as a force-feedback input device (`max77865-haptic`, `fftest`), driven at the motor's 160 Hz (the PWM's timers count from OSCCLK, patches 0063/0064), the RGB LED as `red/green/blue:status` LED class devices (`max77865-pmic`, patch by [homecharlygit](https://github.com/homecharlygit) from the [ztOS S8+ port](https://github.com/homecharlygit/ztOS/tree/samsung-dream2lte)) |
 | Suspend | suspend-to-idle (s2idle, `echo mem > /sys/power/state`): devices and the screen are off, the CPUs idle until the power key, the RTC alarm or Wi-Fi traffic (WoWLAN) wakes the phone. No deep sleep yet (the SoC stays powered) |
 | Modem (Shannon CP) | boots, registers on LTE, mobile data works on `rmnet0` (~13 Mbit/s down on my test); AT commands on `/dev/umts_router`. The test tools in [`tools/modem`](tools/modem) boot the CP from the RADIO partition themselves (no Android binaries), see [notes/modem.md](notes/modem.md). ModemManager drives it through an own plugin ([`tools/modemmanager`](tools/modemmanager)): registration, data, outgoing calls. Call audio works on a WIP kernel branch; no SMS yet |
@@ -161,8 +160,8 @@ submissions.
 
 - brightness: `echo 1500 > /sys/class/backlight/panel/brightness` (0–2916;
   `brightnessctl` works too). It is not saved across reboots.
-- screen off and on: `swaymsg "output * power off"` / `power on`, or
-  swayidle
+- screen off and on: DPMS through the compositor, e.g. `kscreen-doctor --dpms
+  off` / `on` in Plasma
 - charger: `/sys/class/power_supply/max77865-charger/` shows the charger
   type (`usb_type`), the current limits and the battery temperature state
   (`health`). `echo inhibit-charge > charge_behaviour` stops charging while
@@ -175,8 +174,8 @@ submissions.
   charger offers (`usb_type` C or PD, `voltage_now`, `current_max`), and
   `/sys/class/typec/port0/power_operation_mode` the Type-C current
 - audio: the `Output` mixer control picks `Headphones` or `Speaker` (`amixer
-  sset Output Headphones`); [`rootfs/armtix-audio`](rootfs/armtix-audio)
-  sets the headphone route at boot
+  sset Output Headphones`); an init script in [`rootfs`](rootfs) sets the
+  headphone route at boot
 
 ## Booting
 
@@ -252,9 +251,8 @@ real phone.** What differs:
   [`tools/sensorhub`](tools/sensorhub)). No S Pen driver yet, and the rear
   cameras (dual, with another OIS controller) are left off.
 
-The ARMtix zip accepts the S8 and the Note 8 (with a warning) and copies the
-firmware from the phone's own VENDOR partition at install, but by the S8+
-file names (e.g. WiFi's `nvram.txt_r02j_b0`), which may differ on the others. Feedback from S8 and Note 8 owners is welcome;
+The firmware file names below are the S8+'s (e.g. WiFi's `nvram.txt_r02j_b0`)
+and may differ on the others. Feedback from S8 and Note 8 owners is welcome;
 keep TWRP and a backup of BOOT at hand.
 
 ## Building
@@ -331,8 +329,9 @@ derivative, scaled to the input, on the G71 (correct shapes, hard edges;
 plus a fix for the lane constant of the G72/G31 path). Zero would not do:
 GTK4 builds a pixel-sized box from `fwidth()` and gets 0/0 coverage, so it
 draws no text or icons. The script cross-builds a panfrost-only Mesa and installs it to
-`/opt/mesa-g71`, which [`gpu-env`](rootfs/armtix-gpu-env) uses when present. Nothing in `/usr` is
-replaced, so pacman updates don't break it; rebuild after a Mesa update:
+`/opt/mesa-g71`, which the GPU environment script in [`rootfs`](rootfs) uses
+when present. Nothing in `/usr` is replaced, so pacman updates don't break it;
+rebuild after a Mesa update:
 
 ```sh
 PH="ssh root@172.16.42.1" tools/mesa-g71/build.sh install
@@ -355,31 +354,6 @@ cp /vendor/etc/wifi/bcmdhd_clm.blob      brcmfmac4361-pcie.clm_blob
 
 The `_b2` firmware loads but never starts on this module.
 
-## ARMtix TWRP zip
-
-The easiest way to try it: `ARMtix-exynos8895-mainline-*.zip` from the
-[ARMtix releases](https://github.com/proshiv85-byte/armtix-on-s8plus/releases),
-flashed from TWRP. It **erases internal storage** (USERDATA), installs ARMtix
-with this kernel and flashes BOOT. The zip has no Samsung blobs: its
-installer ([`tools/twrp/update-binary`](tools/twrp/update-binary)) copies the
-WiFi, Bluetooth, audio and video decoder firmware from the phone's VENDOR
-partition and takes the CPU frequency plugin out of the Samsung kernel in
-BOOT, or TWRP's kernel in RECOVERY ([`tools/twrp/kfw.c`](tools/twrp/kfw.c)
-finds it through the kernel's built-in firmware table).
-
-[`tools/make-twrp-zip.sh`](tools/make-twrp-zip.sh) builds the zip: the
-kernel and boot image, the modules, and the rootfs streamed from a phone
-running this kernel, sanitized with ARMtix's `rootfs_export.py` (no WiFi
-passwords, SSH keys, logs or personal data; passwords reset to `armtix`;
-Samsung firmware left out). The home directory is ARMtix's `rootfs/overlay`
-with the mainline fixes (sway output name, brightness restore, the dusk
-theme). Needs a checkout of the ARMtix project (`ARTIXP`, default
-`~/work/artixp`):
-
-```sh
-tools/make-twrp-zip.sh [root@172.16.42.1]   # -> out/ARMtix-exynos8895-mainline-<date>.zip
-```
-
 ## Flashing
 
 **Back up your BOOT partition first** (`dd if=/dev/block/by-name/BOOT of=...`
@@ -397,44 +371,37 @@ Both scripts find BOOT by its GPT name on the internal UFS.
 
 To go back, write your old boot image to BOOT from TWRP.
 
-## Rootfs notes (ARMtix)
+## Rootfs notes
 
-ARMtix was made for the 4.4 kernel. To run the same rootfs on both kernels:
+What a root filesystem needs on this kernel, and to run on the vendor's 4.4
+kernel as well. The scripts named here are in [`rootfs`](rootfs):
 
 - [`rootfs/usbnet`](rootfs/usbnet): the `usbnet` service uses the Samsung
   `android_usb` flow on 4.4 and plain configfs on mainline
-- sway: on mainline the screen is the DRM output `DSI-1` instead of
-  `FBDEV-fb0`; [`armtix-sway`](rootfs/armtix-sway) writes the right name to
-  `~/.config/sway/output.conf`. The sway config must include it after its
-  own `set $out FBDEV-fb0` (`include ~/.config/sway/output.conf`), or the
-  scale and the touchscreen mapping go to a screen that doesn't exist (tiny
-  UI, dead touch)
-- GPU environment: [`rootfs/armtix-gpu-env`](rootfs/armtix-gpu-env)
-  (`/usr/local/lib/armtix/gpu-env`, sourced by `armtix-sway`) picks the
-  driver: Mesa `panfrost` on mainline (no `GALLIUM_DRIVER=llvmpipe`, no
-  libhybris), libhybris on 4.4
+- the screen is the DRM output `DSI-1`. A compositor config that names another
+  output applies the scale and the touchscreen mapping to a screen that
+  doesn't exist (tiny UI, dead touch)
+- the GPU environment script picks the driver: Mesa `panfrost` on mainline (no
+  `GALLIUM_DRIVER=llvmpipe`, no libhybris), libhybris on 4.4
 - OpenGL 3.3: panfrost reports OpenGL 3.1 on the G71, and programs that ask
   for 3.3 fail to create a context. Of what 3.2 and 3.3 add it only lacks
-  geometry shaders and timer queries, so `gpu-env` sets
+  geometry shaders and timer queries, so the GPU environment script sets
   `MESA_GL_VERSION_OVERRIDE=3.3` and `MESA_GLSL_VERSION_OVERRIDE=330` (core
   and compatibility profile). Programs using geometry shaders get an error
   when they compile one. Set the two variables to `3.1` / `140` for an app
   to see the real versions
-- graphical programs from SSH or a text console:
-  [`rootfs/armtix-session.sh`](rootfs/armtix-session.sh) in
-  `/etc/profile.d` gives login shells the running sway session's
-  `WAYLAND_DISPLAY`, `DISPLAY` (Xwayland), `SWAYSOCK` and the GPU
-  environment, so programs open on the phone screen without setup (root
-  gets the socket's full path). Without it, GLFW programs fail with
-  "Failed to detect any supported platform". One-shot `ssh phone command`
-  doesn't read login scripts: `ssh -t phone 'bash -lc command'`
+- graphical programs from SSH or a text console need the running session's
+  `WAYLAND_DISPLAY` (for root the socket's full path), `DISPLAY` (Xwayland)
+  and the GPU environment. Without them, GLFW programs fail with "Failed to
+  detect any supported platform". Set in a login script, they don't reach a
+  one-shot `ssh phone command`: use `ssh -t phone 'bash -lc command'`
 - PulseAudio: sinks that may be missing (the 4.4 speaker sink, cards that
   aren't plugged in) have to be optional (`.nofail`), otherwise waybar's
   volume module hangs
 - [`rootfs/60-by-name.rules`](rootfs/60-by-name.rules): udev rule for the
   Android-style `/dev/block/by-name/<GPT name>` links (`BOOT`, `USERDATA`,
-  `EFS`, ...) to the UFS partitions, as on the vendor kernel; the TWRP zip
-  installs it to `/etc/udev/rules.d`
+  `EFS`, ...) to the UFS partitions, as on the vendor kernel; goes to
+  `/etc/udev/rules.d`
 - [`rootfs/firefox-user.js`](rootfs/firefox-user.js): Firefox settings for
   the phone (copy to the profile as `user.js`): pinch zoom in and out with
   phone-style page layout
@@ -442,11 +409,10 @@ ARMtix was made for the 4.4 kernel. To run the same rootfs on both kernels:
   file from the vendor partition, `/vendor/firmware/bcm4361B0_semco.hcd` (or
   `_murata`, whichever matches the `WIFI` entry in
   `/efs/FactoryApp/HwPartInform`), to `/usr/lib/firmware/brcm/BCM4347B0.hcd`.
-  [`rootfs/armtix-btaddr`](rootfs/armtix-btaddr) (`/etc/init.d`, default
-  runlevel, with `bluetoothd`) sets the phone's real address from EFS; the
-  chip starts with a placeholder one
-- USB sound cards: [`armtix-sway`](rootfs/armtix-sway) uses libudev-zero
-  only on 4.4 now; with it PulseAudio's `module-udev-detect` finds no cards.
+  An init script (`/etc/init.d`, default runlevel, with `bluetoothd`) sets the
+  phone's real address from EFS; the chip starts with a placeholder one
+- USB sound cards: use libudev-zero on 4.4 only; with it PulseAudio's
+  `module-udev-detect` finds no cards.
   A custom `default.pa` needs `module-udev-detect`, and a fixed
   `module-alsa-sink` must name its card (`hw:CARD=...`), not `hw:0,0`, or it
   grabs whatever card comes first
@@ -454,8 +420,8 @@ ARMtix was made for the 4.4 kernel. To run the same rootfs on both kernels:
   `/vendor/firmware/calliope_{sram,dram,iva}.bin` to `/usr/lib/firmware/`,
   and `SoundBoosterParam.bin`, `dsm.bin`, `dsm_tune.bin`,
   `APBargeIn_AUDIO_SLSI.bin`, `APBiBF_AUDIO_SLSI.bin`, `AP_AUDIO_SLSI.bin`
-  to `/usr/lib/firmware/abox/`. [`rootfs/armtix-audio`](rootfs/armtix-audio)
-  (`/etc/init.d`) routes the codec to the headphone output on mainline
+  to `/usr/lib/firmware/abox/`. An init script (`/etc/init.d`) routes the
+  codec to the headphone output on mainline
 - Bluetooth audio: install `pulseaudio-bluetooth`; a custom
   `~/.config/pulse/default.pa` must load `module-bluetooth-policy`,
   `module-bluetooth-discover` and `module-switch-on-connect` itself.
