@@ -16,7 +16,7 @@ start() {
 	# the jack, the "Output" control overrides it. The earpiece is
 	# OUT3 in mono on HPOUT4, both channels at -6 dB so their sum can't
 	# clip. Recording uses the main mic (IN3L); IN2L is the second mic,
-	# IN1L the headset mic.
+	# IN1L the headset mic. 140 is +6 dB, as in Samsung's mixer_gains.xml.
 	case $(uname -r) in 4.4.*) ;; *)
 		for i in $(seq 1 30); do
 			[ -e /proc/asound/dream ] && break
@@ -33,7 +33,9 @@ start() {
 		$c name="HPOUT3L Input 2 Volume" 26 &&
 		$c name="OUT3 Demux" HPOUT4 &&
 		$c name="AIF1TX1 Input 1" IN3L &&
-		$c name="AIF1TX2 Input 1" IN3L
+		$c name="AIF1TX2 Input 1" IN3L &&
+		$c name="IN3L Digital Volume" 140 &&
+		$c name="IN2L Digital Volume" 140
 		eend $?
 		return ;;
 	esac
