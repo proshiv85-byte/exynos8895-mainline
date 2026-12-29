@@ -4,7 +4,11 @@
 #   imsd.py [seconds]       register, stay registered (or for that long), log off
 #
 # Commands on the UNIX socket IMS_SOCK, one per connection (see imsc):
-#   status | dial <number> | answer | hangup
+#   status                  "registered yes|no call none", or "... call out|in <state> <number>"
+#   dial <number> | answer | hangup
+#   dtmf <keys>             key presses during a call
+#   cause                   why the last call ended: a SIP status, or 0 for a normal end
+#   watch                   keep the connection: the status now and after every change
 #
 # The modem only carries the packets: the signalling (SIP) runs here, over the
 # data connection of the APN "ims" (rmnet1), as in Samsung's imsservice.
@@ -17,8 +21,8 @@
 #
 # IPv4 only, one registration, no emergency calls. The identities come from
 # the IMSI (3GPP TS 23.003 13); they and the keys stay out of the log.
-import array, base64, ctypes, hashlib, math, os, pwd, random, re, secrets, select, signal, socket, struct, subprocess
-import sys, threading, time, uuid
+import array, base64, ctypes, hashlib, math, os, pwd, random, re, secrets, select, shutil, signal, socket, struct
+import subprocess, sys, threading, time, uuid
 
 CID = int(os.environ.get('IMS_CID', '2'))
 DEV = 'rmnet%d' % (CID - 1)
@@ -28,6 +32,14 @@ LOG = os.environ.get('LOG')
 # who runs the sound server (empty: this user), and a file for what the other side says
 AUDIO_USER = os.environ.get('AUDIO_USER', '')
 RECORD = os.environ.get('RECORD')
+# instead of PulseAudio: a program that plays its input or records to its output,
+# called with play|rec <rate> (Android, android/aosp)
+IMS_AUDIO = os.environ.get('IMS_AUDIO', '')
+# a routing table for the connection, where the main one isn't used (Android)
+TABLE = os.environ.get('IMS_TABLE', '')
+# keep a sleeping phone awake while something happens, and wake it to renew the
+# registration (Android, which sleeps whenever nobody holds a wake lock)
+IMS_WAKE = os.environ.get('IMS_WAKE', '')
 # the sound card and its output for calls without headphones (empty: leave it)
 CARD = os.environ.get('CARD', 'dream')
 CALL_OUTPUT = os.environ.get('CALL_OUTPUT', 'Earpiece')
@@ -39,7 +51,7 @@ EMERGENCY = ('112', '911', '101', '102', '103', '104', '999', '000', '110', '118
 EXPIRES = 600000
 REQID = 8895
 SO_BINDTODEVICE = 25
-t0 = time.time()
+t0 = time.monotonic()
 secret = {}             # text -> what the log shows instead
 
 
@@ -47,7 +59,7 @@ def log(*a):
     t = ' '.join(str(x) for x in a)
     for k, v in secret.items():
         t = t.replace(k, v)
-    line = '%9.3f %s\n' % (time.time() - t0, t)
+    line = '%9.3f %s\n' % (time.monotonic() - t0, t)
     if LOG:
         with open(LOG, 'a') as f:
             f.write(line)
@@ -57,6 +69,23 @@ def log(*a):
 
 
 # ------------------------------------------------------------ modem
+def wake(sec):
+    if IMS_WAKE:
+        try:
+            with open('/sys/power/wake_lock', 'w') as f:
+                f.write('imsd %d' % (sec * 1000000000))
+        except OSError as e:
+            log('no wake lock:', e)
+
+
+def alarm(sec):
+    """a file that is readable after this time, also when the phone sleeps then"""
+    clock = 9 if IMS_WAKE else time.CLOCK_BOOTTIME      # CLOCK_BOOTTIME_ALARM
+    fd = os.timerfd_create(clock, flags=os.TFD_CLOEXEC)
+    os.timerfd_settime(fd, initial=sec)
+    return fd
+
+
 def shc(cmd):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(30)
@@ -77,8 +106,22 @@ def run(*a):
     return p.stdout if p.returncode == 0 else ''
 
 
+def identity_shannond():
+    """the same from shannond, where ModemManager doesn't have the AT port"""
+    imsi = shc('imsi')
+    imei = re.search(r'\b(\d{15})\b', shc('at AT+CGSN'))
+    if not imsi.isdigit() or not imei:
+        raise OSError('no IMSI or IMEI from the modem')
+    # EF_AD: the fourth byte is the length of the network code (3GPP TS 31.102 4.2.18)
+    ad = shc('sim b0 6fad 3f007fff 0 0 4').split()
+    n = int(ad[1][6:8], 16) & 15 if ad[0] == '9000' and len(ad) > 1 and len(ad[1]) >= 8 else 2
+    return imsi, imei[1], 3 + (n if n in (2, 3) else 2)
+
+
 def identity():
     """IMSI, IMEI and the network's code length, from ModemManager"""
+    if not shutil.which('mmcli'):
+        return identity_shannond()
     imei = re.search(r'equipment id: *(\d{15})', run('mmcli', '-m', 'any'))
     sim = re.search(r'/org/\S*/SIM/\d+', run('mmcli', '-m', 'any'))
     t = run('mmcli', '-i', sim[0]) if sim else ''
@@ -107,8 +150,13 @@ def pdn_up():
         raise OSError('the network gave no call server')
     with open('/proc/sys/net/ipv4/conf/%s/rp_filter' % DEV, 'w') as f:
         f.write('2')
+    table = ['table', TABLE] if TABLE else []
+    if TABLE:
+        rule = ['oif', DEV, 'lookup', TABLE, 'pref', '9000']
+        subprocess.run(['ip', 'rule', 'del'] + rule, capture_output=True)
+        subprocess.run(['ip', 'rule', 'add'] + rule)
     for x in servers:
-        subprocess.run(['ip', 'route', 'replace', x + '/32', 'dev', DEV, 'src', m[1]])
+        subprocess.run(['ip', 'route', 'replace', x + '/32', 'dev', DEV, 'src', m[1]] + table)
     return m[1], servers
 
 
@@ -185,7 +233,7 @@ class Ipsec:
             self.sas.append((src, dst, spi))
             self.xfrm('state', 'add', 'src', src, 'dst', dst, 'proto', 'esp', 'spi', str(spi), 'reqid', rid,
                       'mode', 'transport', 'auth-trunc', alg[0], alg[1], '96', 'enc', 'ecb(cipher_null)', '')
-            for proto in ('tcp', 'udp'):
+            for proto in ('6', '17'):       # TCP and UDP: Android's ip knows no names
                 self.xfrm('policy', 'add', 'src', src, 'dst', dst, 'proto', proto, 'sport', str(sp),
                           'dport', str(dp), 'dir', way, 'tmpl', 'src', src, 'dst', dst, 'proto', 'esp',
                           'reqid', rid, 'mode', 'transport')
@@ -223,6 +271,7 @@ class Ims:
         self.registered = False
         self.route, self.uris, self.refresh = [], [], 0
         self.auth = self.call = self.last = None
+        self.cause = 0
         log('IMS connection: %s on %s, call servers %s' % (self.ip, DEV, ' '.join(self.servers)))
 
     def me(self):
@@ -299,6 +348,8 @@ class Ims:
         out = who.replace('realm="%s"' % self.dom, 'realm="%s"' % a['realm']) + ', nonce="%s", algorithm=AKAv1-MD5' % a['nonce']
         if a['opaque']:
             out += ', opaque="%s"' % a['opaque']
+        if a.get('auts'):
+            out += ', auts="%s"' % a['auts']
         if a['qop']:
             nc, cn = '%08x' % a['nc'], secrets.token_hex(8)
             return out + ', qop=auth, nc=%s, cnonce="%s", response="%s"' % (
@@ -308,19 +359,26 @@ class Ims:
     def login(self, server):
         self.server, self.auth = server, None
         self.sec = Ipsec(self.ip, server)
-        self.connect(server, 5060, 0)
-        m = self.register(EXPIRES, self.sock.getsockname()[1])
-        self.sock.close()
-        if m.code != 401:
-            raise ConnectionError('expected a challenge: ' + m.first)
-        c = params(m.get('www-authenticate'))
-        ch = base64.b64decode(c['nonce'])
-        r = shc('aka %s %s' % (ch[:16].hex(), ch[16:32].hex())).split()
-        log('challenge from %s, the SIM says: %s' % (server, r[0] if r[0] in ('ok', 'sync') else ' '.join(r)))
-        if r[0] != 'ok':
-            raise ConnectionError('no login without the SIM')
-        self.auth = {'realm': c.get('realm', self.dom), 'nonce': c['nonce'], 'opaque': c.get('opaque', ''),
-                     'qop': 'auth' in c.get('qop', ''), 'res': bytes.fromhex(r[1]), 'nc': 0}
+        for again in (False, True):
+            self.connect(server, 5060, 0)
+            m = self.register(EXPIRES, self.sock.getsockname()[1])
+            self.sock.close()
+            if m.code != 401:
+                raise ConnectionError('expected a challenge: ' + m.first)
+            c = params(m.get('www-authenticate'))
+            ch = base64.b64decode(c['nonce'])
+            r = shc('aka %s %s' % (ch[:16].hex(), ch[16:32].hex())).split()
+            log('challenge from %s, the SIM says: %s' % (server, r[0] if r[0] in ('ok', 'sync') else ' '.join(r)))
+            self.auth = {'realm': c.get('realm', self.dom), 'nonce': c['nonce'], 'opaque': c.get('opaque', ''),
+                         'qop': 'auth' in c.get('qop', ''), 'res': b'', 'nc': 0}
+            if r[0] == 'ok':
+                self.auth['res'] = bytes.fromhex(r[1])
+                break
+            # the network's counter is behind the SIM's: it gets the SIM's and sends a new
+            # challenge (RFC 3310 3.4, the answer to the old one is computed without a password)
+            if r[0] != 'sync' or again:
+                raise ConnectionError('no login without the SIM')
+            self.auth['auts'] = base64.b64encode(bytes.fromhex(r[1])).decode()
         verify = m.get('security-server')
         self.sec.up(verify, r[3])
         self.connect(server, self.sec.r_s, self.sec.port_c)
@@ -351,6 +409,19 @@ class Ims:
         if self.sec:
             self.sec.down()
 
+
+    def status(self):
+        c = self.call if self.call and self.call.state != 'released' else None
+        return 'registered %s call %s' % ('yes' if self.registered else 'no',
+                                          '%s %s %s' % ('out' if c.out else 'in', c.state, c.number or '-') if c else 'none')
+
+    def changed(self):
+        for c in list(watchers):
+            try:
+                c.send(self.status().encode() + b'\n', socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+            except OSError:
+                watchers.discard(c)
+                c.close()
 
     # -------------------------------------------------------- requests over the protected link
     def listen(self):
@@ -423,9 +494,9 @@ class Codec:
 
     def __init__(self, rate):
         self.rate, self.n = rate, rate // 50
-        self.nb = lib('libopencore-amrnb.so.0')
-        self.dec = self.nb if rate == 8000 else lib('libopencore-amrwb.so.0')
-        self.enc = self.nb if rate == 8000 else lib('libvo-amrwbenc.so.0', os.path.join(HERE, 'libvo-amrwbenc.so.0'))
+        self.nb = lib('libopencore-amrnb.so.0', 'libims_amr.so')
+        self.dec = self.nb if rate == 8000 else lib('libopencore-amrwb.so.0', 'libims_amr.so')
+        self.enc = self.nb if rate == 8000 else lib('libims_amr.so', 'libvo-amrwbenc.so.0', os.path.join(HERE, 'libvo-amrwbenc.so.0'))
         if not self.dec or not self.enc:
             raise OSError('no codec for %d Hz' % rate)
         p = ctypes.c_void_p
@@ -490,33 +561,62 @@ def level(pcm):
 class Agc:
     """brings speech from the microphone to a normal level (the mics are quiet,
     Samsung's voice processing does this too), one frame at a time"""
-    TARGET, LOW, HIGH = 3000, 1.0, 16.0     # RMS of speech (-21 dBFS), gain 0 to 24 dB
+    TARGET, LOW, HIGH = 5500, 1.0, 40.0     # RMS of speech (-15.5 dBFS), gain 0 to 32 dB
+    KNEE = 14000                            # above it peaks are rounded off, not cut
 
-    def __init__(self):
+    def __init__(self, rate):
         self.gain = self.now = MIC_GAIN
         self.noise, self.speech, self.n = 30.0, 0.0, 0
+        self.raw = self.sent = 0.0          # for the log: speech before the filter, and as sent
+        # high-pass at 150 Hz, 4th order: breath and handling are louder than the voice down there,
+        # and no phone at the other end plays them
+        w = math.tan(math.pi * 150 / rate)
+        self.f = []         # two sections: factor, a1, a2, state
+        for q in (1.8478, 0.7654):
+            k = 1 / (1 + q * w + w * w)
+            self.f.append([k, 2 * (w * w - 1) * k, (1 - q * w + w * w) * k, 0.0, 0.0])
 
     def frame(self, pcm, far=0):
         """far: level of what the other side says now; its echo is no speech"""
         x = array.array('h', pcm)
-        rms = level(pcm)
+        y = x
+        for f in self.f:
+            b0, a1, a2, z1, z2 = f
+            src, y = y, []
+            for v in src:
+                v *= b0
+                o = v + z1
+                z1 = z2 - 2 * v - a1 * o
+                z2 = v - a2 * o
+                y.append(o)
+            f[3:] = z1, z2
+        rms = math.sqrt(sum([v * v for v in y]) / max(1, len(y)))
         # the background: down at once, up by 1 dB a second
         self.noise = max(2.0, min(rms, self.noise * 1.0023))
-        if rms > max(4 * self.noise, 25) and far < 300:
+        speech = rms > max(4 * self.noise, 25) and far < 300
+        if speech:
             self.n += 1
             self.speech += (rms - self.speech) / min(self.n, 50)
             want = min(self.HIGH, max(self.LOW, self.TARGET / self.speech))
-            # down in 0.1 s, up in 1 s
-            self.gain += (want - self.gain) * (0.2 if want < self.gain else 0.02)
-        peak = max(map(abs, x), default=0)
-        g = min(self.gain, 30000 / peak) if peak else self.gain
+            # down in 0.1 s, up in 0.4 s
+            self.gain += (want - self.gain) * (0.2 if want < self.gain else 0.05)
+        peak = max(map(abs, y), default=0)
+        g = min(self.gain, 50000 / peak) if peak else self.gain
         # from the last gain to this one within 2 ms, no steps
-        n, old = max(1, len(x) // 10), self.now
-        for i in range(len(x)):
-            k = g if i >= n else old + (g - old) * i / n
-            x[i] = max(-32768, min(32767, int(x[i] * k)))
+        n, old, knee, room = max(1, len(y) // 10), self.now, self.KNEE, 32000 - self.KNEE
+        for i, v in enumerate(y):
+            v *= g if i >= n else old + (g - old) * i / n
+            if v > knee:
+                v = knee + room * (1 - math.exp((knee - v) / room))
+            elif v < -knee:
+                v = -knee - room * (1 - math.exp((knee + v) / room))
+            x[i] = int(v)
         self.now = g
-        return x.tobytes()
+        out = x.tobytes()
+        if speech:
+            self.raw += (level(pcm) - self.raw) / min(self.n, 500)
+            self.sent += (level(out) - self.sent) / min(self.n, 500)
+        return out
 
 
 class Voice(threading.Thread):
@@ -536,6 +636,7 @@ class Voice(threading.Thread):
                 pass
         self.peer = self.codec = self.pt = None
         self.stop, self.sent, self.got, self.lost = False, 0, 0, 0
+        self.keys, self.key_pt, self.key = [], None, None
         self.talk = False       # nothing from the microphone before the call is answered
 
     @staticmethod
@@ -548,12 +649,17 @@ class Voice(threading.Thread):
     def microphone(self):
         """a real source: the default may be the monitor of the speaker, and the
         other side would hear itself"""
+        if IMS_AUDIO:
+            return 'Android'
         names = [x.split('\t')[1] for x in run(*self.as_user(['pactl', 'list', 'short', 'sources'])).splitlines()
                  if x.count('\t') > 1]
         return next((x for x in names if not x.endswith('.monitor')), None)
 
     def output(self, on):
         """the earpiece during a call, unless headphones are plugged in"""
+        self.old = None if on else self.old
+        if IMS_AUDIO:           # Android does this itself
+            return
         get = lambda: re.search(r': values=(\d+)', run('amixer', '-c', CARD, 'cget', 'name=Output'))
         if on:
             m = get()
@@ -566,6 +672,10 @@ class Voice(threading.Thread):
                 run('amixer', '-c', CARD, '-q', 'cset', 'name=Output', self.old)
 
     def sound(self, prog, device=None):
+        if IMS_AUDIO:
+            return subprocess.Popen([IMS_AUDIO, 'play' if prog == 'pacat' else 'rec', str(self.codec.rate)],
+                                    stdin=subprocess.PIPE if prog == 'pacat' else subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE if prog == 'parec' else subprocess.DEVNULL, bufsize=0)
         cmd = [prog, '--raw', '--format=s16le', '--channels=1', '--rate=%d' % self.codec.rate, '--latency-msec=40',
                '--property=media.role=phone']
         if device:
@@ -573,6 +683,22 @@ class Voice(threading.Thread):
         return subprocess.Popen(self.as_user(cmd), stdin=subprocess.PIPE if prog == 'pacat' else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE if prog == 'parec' else subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, bufsize=0)
+
+    def key_frame(self, ts):
+        """a key press as RTP events (RFC 4733): 160 ms, the end three times, 100 ms pause"""
+        if not self.key:
+            if not self.keys:
+                return None
+            self.key = [self.keys.pop(0), 0, ts]
+        code, n, start = self.key
+        self.key[1] += 1
+        if n >= 15:
+            self.key = None
+        if n > 10:
+            return b''          # the pause: nothing at all
+        end = n >= 8
+        return struct.pack('>BBHII', 0x80, self.key_pt | (0x80 if n == 0 else 0), 0, start, 0), \
+            struct.pack('>BBH', code, (0x80 if end else 0) | 10, min(n + 1, 8) * self.codec.n)
 
     def begin(self, peer, pt, rate):
         if self.peer:
@@ -592,7 +718,7 @@ class Voice(threading.Thread):
             os.set_blocking(rec.stdout.fileno(), False)
             ears.append(rec.stdout)
         dump = open(RECORD, 'wb') if RECORD else None
-        agc, far, far_t = Agc(), 0, 0
+        agc, far, far_t = Agc(self.codec.rate), 0, 0
         seq, ts, ssrc = secrets.randbelow(65536), secrets.randbelow(1 << 31), secrets.randbelow(1 << 32)
         size, mic, last, due = self.codec.n * 2, b'', None, time.monotonic()
         try:
@@ -627,8 +753,15 @@ class Voice(threading.Thread):
                 if time.monotonic() >= due:
                     due += 0.02
                     frame, mic = (mic[:size], mic[size:]) if len(mic) >= size else (bytes(size), mic)
-                    pl = self.codec.encode(agc.frame(frame, far) if self.talk else bytes(size))
-                    self.s.sendto(struct.pack('>BBHII', 0x80, self.pt | (0x80 if not self.sent else 0), seq, ts, ssrc) + pl, self.peer)
+                    ev = self.key_frame(ts)
+                    if ev is None:
+                        pl = self.codec.encode(agc.frame(frame, far) if self.talk else bytes(size))
+                        self.s.sendto(struct.pack('>BBHII', 0x80, self.pt | (0x80 if not self.sent else 0), seq, ts, ssrc) + pl, self.peer)
+                    elif ev:
+                        h, pl = ev
+                        self.s.sendto(h[:2] + struct.pack('>H', seq) + h[4:8] + struct.pack('>I', ssrc) + pl, self.peer)
+                    else:
+                        seq = (seq - 1) & 0xffff        # not sent, no gap
                     seq, ts, self.sent = (seq + 1) & 0xffff, (ts + self.codec.n) & 0xffffffff, self.sent + 1
         except Exception as e:
             log('voice:', repr(e))
@@ -637,8 +770,8 @@ class Voice(threading.Thread):
                 if x:
                     x.terminate()
             self.output(False)
-            log('voice: microphone: speech level %.0f, background %.0f, gain %.0f dB'
-                % (agc.speech, agc.noise, 20 * math.log10(agc.gain)))
+            log('voice: microphone: speech %.0f, without the rumble %.0f, background %.0f, gain %.0f dB, sent at %.0f'
+                % (agc.raw, agc.speech, agc.noise, 20 * math.log10(agc.gain), agc.sent))
             if dump:
                 dump.close()
 
@@ -651,7 +784,8 @@ class Voice(threading.Thread):
 
 
 def sdp_codecs():
-    wb = lib('libvo-amrwbenc.so.0', os.path.join(HERE, 'libvo-amrwbenc.so.0')) and lib('libopencore-amrwb.so.0')
+    wb = lib('libims_amr.so') or (lib('libvo-amrwbenc.so.0', os.path.join(HERE, 'libvo-amrwbenc.so.0')) and
+                                  lib('libopencore-amrwb.so.0'))
     return ([(104, 'AMR-WB', 16000)] if wb else []) + [(102, 'AMR', 8000)]
 
 
@@ -665,7 +799,7 @@ class Call:
         self.tag, self.cseq, self.cid = secrets.token_hex(6), 1, str(uuid.uuid4())
         self.rtag, self.target, self.route, self.answered = '', '', [], False
         self.sid = secrets.randbelow(1 << 31)
-        self.branch, self.rel, self.ok = None, set(), None
+        self.branch, self.rel, self.ok, self.events = None, set(), None, {}
         if self.out:
             self.dial()
         else:
@@ -677,10 +811,12 @@ class Call:
         clocks = []
         for pt, name, rate in c:
             t += ['a=rtpmap:%d %s/%d/1' % (pt, name, rate), 'a=fmtp:%d mode-change-capability=2;max-red=0' % pt]
-        # key presses, one for each clock rate
+        # key presses, one for each clock rate; an answer keeps the caller's numbers
         for pt, _, rate in c:
-            clocks.append(pt - 3)
-            t += ['a=rtpmap:%d telephone-event/%d' % (pt - 3, rate), 'a=fmtp:%d 0-15' % (pt - 3)]
+            k = pt - 3 if not codecs else self.events.get(rate)
+            if k is not None:
+                clocks.append(k)
+                t += ['a=rtpmap:%d telephone-event/%d' % (k, rate), 'a=fmtp:%d 0-15' % k]
         self.sid += 1
         return '\r\n'.join(['v=0', 'o=- %d %d IN IP4 %s' % (self.sid, self.sid, ip), 's=-', 'c=IN IP4 ' + ip, 't=0 0',
                             'm=audio %d RTP/AVP %s' % (self.voice.port, ' '.join(str(x) for x in [y[0] for y in c] + clocks)),
@@ -697,6 +833,7 @@ class Call:
         maps = {int(a): (b.upper(), int(c)) for a, b, c in re.findall(r'^a=rtpmap:(\d+) ([\w-]+)/(\d+)', part, re.M)}
         fmtp = dict(re.findall(r'^a=fmtp:(\d+) (.*)$', part, re.M))
         ours = {(n, r) for _, n, r in sdp_codecs()}
+        self.events = {r: p for p, (n, r) in maps.items() if n == 'TELEPHONE-EVENT'}
         for x in m[2].split():
             pt = int(x)
             if maps.get(pt) in ours and 'octet-align=1' not in fmtp.get(x, ''):
@@ -707,6 +844,7 @@ class Call:
         if x and x[0][1] and x[0][0] != '0.0.0.0':
             if not self.voice.peer:
                 log('voice: %s at %d Hz with %s:%d' % (x[3], x[2], *x[0]))
+            self.voice.key_pt = self.events.get(x[2])
             self.voice.begin(x[0], x[1], x[2])
         return x
 
@@ -785,6 +923,7 @@ class Call:
         self.rtag, self.target = t[1] if t else '', self.uri
         self.route = self.route if not self.answered else []
         self.request('ACK', cseq=1, branch=self.branch)
+        self.ims.cause = m.code
         self.end('%d %s %s' % (m.code, m.first.split(' ', 2)[2], m.get('reason') or m.get('warning')))
 
     # ---- being called
@@ -818,7 +957,7 @@ class Call:
         self.answered = True
         # sent again until the other side confirms it (RFC 3261 13.3.1.4)
         self.ok = self.ims.last
-        self.ok_wait, self.ok_next, self.ok_end = 0.5, time.time() + 0.5, time.time() + 32
+        self.ok_wait, self.ok_next, self.ok_end = 0.5, time.monotonic() + 0.5, time.monotonic() + 32
         if self.offer:
             self.start_media(self.invite.body)
         self.voice.talk = True
@@ -826,15 +965,15 @@ class Call:
         return 'ok'
 
     def tick(self):
-        if not self.ok or self.state != 'connected' or time.time() < self.ok_next:
+        if not self.ok or self.state != 'connected' or time.monotonic() < self.ok_next:
             return
-        if time.time() > self.ok_end:
+        if time.monotonic() > self.ok_end:
             self.ok = None
             self.request('BYE')
             return self.end('the other side never confirmed our answer')
         self.ims.send(self.ok[1], self.ok[2], self.frm)
         self.ok_wait = min(self.ok_wait * 2, 4)
-        self.ok_next = time.time() + self.ok_wait
+        self.ok_next = time.monotonic() + self.ok_wait
 
     # ---- both
     def incoming_request(self, m, frm):
@@ -880,6 +1019,7 @@ class Call:
         if state != self.state:
             self.state = state
             log('call:', state)
+            self.ims.changed()
 
     def end(self, why):
         if self.state != 'released':
@@ -889,18 +1029,29 @@ class Call:
 
 
 # ------------------------------------------------------------ main loop
+watchers = set()        # connections of "watch"
+
+
 def command(ims, line):
     w = line.split()
     c = ims.call if ims.call and ims.call.state != 'released' else None
     if w == ['status']:
-        return 'registered %s call %s' % ('yes' if ims.registered else 'no',
-                                          '%s %s %s' % ('out' if c.out else 'in', c.state, c.number) if c else 'none')
+        return ims.status()
+    if w == ['cause']:
+        return str(ims.cause)
+    if w[:1] == ['dtmf'] and len(w) == 2 and re.fullmatch(r'[\d*#A-Da-d]+', w[1]):
+        if not c or c.state != 'connected' or c.voice.key_pt is None:
+            return 'error no call that takes key presses'
+        c.voice.keys += ['0123456789*#ABCD'.index(k) for k in w[1].upper()]
+        return 'ok'
     if w[:1] == ['dial'] and len(w) == 2 and re.fullmatch(r'\+?[\d*#]+', w[1]):
         if c:
             return 'error busy'
         if w[1] in EMERGENCY:
             return 'error no emergency calls here: use the modem ("shc dial")'
+        ims.cause = 0
         ims.call = Call(ims, w[1])
+        ims.changed()
         return 'ok'
     if w == ['answer']:
         return c.answer() if c else 'error no call'
@@ -928,7 +1079,9 @@ def request_in(ims, m, frm):
         if c and c.state != 'released':
             ims.respond(m, frm, 486, 'Busy Here', secrets.token_hex(6))
         else:
+            ims.cause = 0
             ims.call = Call(ims, invite=m, frm=frm)
+            ims.changed()
     elif m.method in ('OPTIONS', 'NOTIFY'):
         ims.respond(m, frm, 200, 'OK', secrets.token_hex(6), ['Allow: ' + ALLOW])
     elif m.method != 'ACK':
@@ -945,16 +1098,27 @@ def serve(ims, end):
     srv.bind(IMS_SOCK)
     os.chmod(IMS_SOCK, 0o600)
     srv.listen(4)
-    renew = time.time() + ims.refresh / 2
-    while (not end or time.time() < end) and (time.time() < renew or ims.call and ims.call.state != 'released'):
+    renew, old, held = alarm(ims.refresh / 2), False, 0
+    while (not end or time.monotonic() < end) and (not old or ims.call and ims.call.state != 'released'):
         if ims.call:
             ims.call.tick()
-        for f in select.select([srv, ims.tcp, ims.udp] + list(ims.conns), [], [], 0.25)[0]:
-            if f == srv:
+            if ims.call.state != 'released' and time.monotonic() - held > 5:
+                wake(15)
+                held = time.monotonic()
+        for f in select.select([srv, ims.tcp, ims.udp] + list(ims.conns) + ([] if old else [renew]), [], [], 0.25)[0]:
+            if f == renew:
+                wake(60)
+                os.close(renew)
+                old = True
+            elif f == srv:
                 c, _ = srv.accept()
                 c.settimeout(2)
                 try:
                     line = c.recv(4096).decode(errors='replace').strip()
+                    if line == 'watch':
+                        watchers.add(c)
+                        ims.changed()
+                        continue
                     c.sendall((command(ims, line) + '\n').encode())
                 except OSError as e:
                     log('command:', e)
@@ -966,10 +1130,12 @@ def serve(ims, end):
                 else:
                     ims.conns[c] = b''
             elif f == ims.udp:
+                wake(15)
                 d, a = f.recvfrom(65536)
                 if a[0] == ims.server and d.strip():
                     request_in(ims, Msg(d), a)
             else:
+                wake(15)
                 try:
                     d = f.recv(65536)
                 except OSError:
@@ -1009,18 +1175,37 @@ def session(end):
         if ims.call and ims.call.state != 'released':
             ims.call.hangup()
         ims.logoff()
+        # a client that comes back finds the next registration
+        for c in list(watchers):
+            c.close()
+        watchers.clear()
         try:
             shc('pdp down %d' % CID)
         except OSError:
             pass
 
 
+def wait_for_lte():
+    """no attempts, and no longer and longer pauses, while there is no network to register on"""
+    while True:
+        try:
+            r = shc('reg').split()
+            if len(r) == 6 and r[1] in ('2', '6') and r[2] == 'lte':
+                wake(60)
+                return
+        except OSError:         # shannond isn't there yet
+            pass
+        time.sleep(3)
+
+
 def main():
-    end = time.time() + float(sys.argv[1]) if len(sys.argv) > 1 else None
+    end = time.monotonic() + float(sys.argv[1]) if len(sys.argv) > 1 else None
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     wait = 5
-    while not end or time.time() < end:
-        t = time.time()
+    while not end or time.monotonic() < end:
+        if not end:
+            wait_for_lte()
+        t = time.monotonic()
         try:
             session(end)
         except OSError as e:
@@ -1028,9 +1213,11 @@ def main():
         except KeyboardInterrupt:
             break
         # lost at once: the network or the modem isn't ready
-        wait = 5 if time.time() - t > 120 else min(wait * 2, 300)
+        wait = 5 if time.monotonic() - t > 120 else min(wait * 2, 300)
         if not end:
-            time.sleep(wait)
+            fd = alarm(wait)
+            os.read(fd, 8)
+            os.close(fd)
 
 
 if __name__ == '__main__':

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Send a command to imsd: imsc status | dial <number> | answer | hangup
+# Send a command to imsd: imsc status | dial <number> | answer | hangup | dtmf <keys>
 import os, socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(os.environ.get('IMS_SOCK', '/run/imsd.sock'))

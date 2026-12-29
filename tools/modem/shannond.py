@@ -15,7 +15,8 @@
 #   radio on|off            IPC_PWR_PHONE_STATE normal / low power. Replies once the
 #                           CP has done it: "ok" or "error ..."
 #   signal                  signal quality in percent, "none" if not known
-#   operator                the name the network sent, "none" without one
+#   operator                the name the network sent, or in the home network the
+#                           SIM's, "none" without
 #   ussd new|reply <text>   send a USSD code, or an answer in an open session.
 #                           Replies with the network's answer: "<m> <text in hex
 #                           UTF-8>", m as in 3GPP TS 27.007 +CUSD (1: it expects a
@@ -37,6 +38,15 @@
 #   aka <RAND> <AUTN>       the SIM's answer (USIM) to an authentication challenge, all
 #                           in hex: "ok <RES> <CK> <IK>", "sync <AUTS>" (the SIM wants
 #                           a newer challenge) or "error ..."
+#   sim <command> <file> <path> <p1> <p2> <p3> [<data>]
+#                           access to a file of the SIM (USIM application), all in hex:
+#                           "<sw1><sw2> [<data>]", or "error ..."
+#   imsi                    the SIM's IMSI, "none" without
+#   reg                     registration: "<voice> <data> <access> <network> <area> <cell>",
+#                           the first two as in 0x0805 (2 home, 6 roaming, 4 denied), access
+#                           "lte" or "other", area and cell in hex; "-" for what isn't known
+#   watch                   keep the connection: a line now and whenever something changes,
+#                           one of sim, radio, reg, signal, calls, data, sms
 #   dial <number>           voice call (ATD<number>;)
 #   answer                  answer the ringing call (ATA)
 #   hangup                  end the voice calls (AT+CHUP)
@@ -85,7 +95,7 @@ CALL_VOLUME = int(os.environ.get('CALL_VOLUME', '5'))
 CALL_AUDIO = os.environ.get('CALL_AUDIO', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call-audio.sh'))
 # the display's DPMS state, to tell the CP when the screen is off (empty: don't)
 SCREEN = os.environ.get('SCREEN', '/sys/class/drm/card0-DSI-1/dpms')
-t0 = time.time()
+t0 = time.monotonic()
 state = {'sim': None, 'phone': None, 'calls': {}, 'voice': {}, 'voice_dir': {}, 'voice_num': {}, 'clip': None}
 # IPC call status values (1, 3, 4 and 5 seen; 2 from libsamsung-ipc)
 CALL_STATES = {1: 'dialing', 2: 'alerting', 3: 'connected', 4: 'released', 5: 'alerting'}
@@ -95,7 +105,7 @@ CALL_LIST_STATES = {1: 'connected', 2: 'held', 3: 'dialing', 4: 'alerting', 5: '
 
 
 def log(*a):
-    LOG.write('%9.3f ' % (time.time() - t0) + ' '.join(str(x) for x in a) + '\n')
+    LOG.write('%9.3f ' % (time.monotonic() - t0) + ' '.join(str(x) for x in a) + '\n')
 
 
 # ------------------------------------------------------------ CP boot
@@ -312,6 +322,7 @@ auto_deadline = 0
 auto_apns = []      # [(apn, login)], best first
 auto_pos = 0        # the one in use
 auto_imsi = ''
+spn = ''            # the operator's name on the SIM
 auto_good = False   # LTE or data has worked with it
 auto_cids = {}      # cid -> (first, current position) of "pdp auto"
 pdp_failed = {}     # cid -> cause
@@ -321,10 +332,50 @@ reg_status = {}     # domain -> registration status
 USIM_AID = bytes.fromhex('a0000000871002f230ff018907020000')
 
 
-def msg_sim_read(fid, n):
-    # READ BINARY of a file of the USIM application, as rild sends it
-    return (bytes([0x05, 0x05, 0x02, 0xb0, 0, 16]) + USIM_AID +
-            struct.pack('<HBHH', fid, 2, 0x3f00, 0x7fff) + bytes(6) + bytes([0, 0, 0, 0, n]))
+def msg_sim_io(cmd, fid, path, p1, p2, p3, data=b''):
+    # access to a file of the USIM application, as rild sends it (IpcTxGetRsimWithAid); path: 2 bytes for each directory
+    dirs = b''.join(path[i:i + 2][::-1] for i in range(0, min(len(path), 12), 2))
+    return (bytes([0x05, 0x05, 0x02, cmd, 0, 16]) + USIM_AID + struct.pack('<HB', fid, len(dirs) // 2) +
+            dirs.ljust(12, b'\0') + bytes([p1, p2, p3]) + data)
+
+
+# One request at a time: the CP gives the answers of overlapping ones the number of the
+# latest, and they get mixed up
+sim_queue = []          # [(conn or function, message)], the head is the one sent
+sim_wait = None         # (mseq, deadline)
+
+
+def sim_send_next():
+    global sim_wait
+    sim_wait = (ipc_send(sim_queue[0][1]), time.monotonic() + 10) if sim_queue else None
+
+
+def sim_request(who, msg):
+    sim_queue.append((who, msg))
+    if len(sim_queue) == 1:
+        sim_send_next()
+
+
+def sim_done(text):
+    who = sim_queue.pop(0)[0]
+    who(text) if callable(who) else reply(who, text)
+    sim_send_next()
+
+
+def sim_input(g, i, aseq, d):
+    """True for the answer to a "sim" command"""
+    if not sim_wait or (aseq - sim_wait[0]) & 0xff > 127:       # none, or one given up
+        return False
+    if (g, i) == (0x05, 0x05) and len(d) >= 2:
+        n = d[2] if len(d) > 2 else 0
+        sim_done(('%02x%02x %s' % (d[0], d[1], d[3:3 + n].hex())).strip())
+        return True
+    if (g, i) == (0x80, 0x01) and d[:2] == b'\x05\x05':
+        code = d[3] | d[4] << 8 if len(d) > 4 else 0
+        if code != 0x8000:
+            sim_done('error the modem refused it (%#06x)' % code)
+        return True
+    return False
 
 
 def sim_name(d):
@@ -398,7 +449,7 @@ def apn_candidates(imsi, name=''):
 
 def auto_next(step, msg, timeout=5):
     global auto_step, auto_deadline
-    auto_step, auto_deadline = step, time.time() + timeout
+    auto_step, auto_deadline = step, time.monotonic() + timeout
     if msg:
         ipc_send(msg)
 
@@ -414,7 +465,8 @@ def auto_send():
 
 
 def auto_lookup(name):
-    global auto_apns, auto_pos, auto_good
+    global auto_apns, auto_pos, auto_good, spn
+    spn = name
     auto_apns, auto_pos, auto_good = apn_candidates(auto_imsi, name), 0, False
     log('apn: SIM of %s "%s": %s' % (auto_imsi[:5], name, ', '.join(x[0] for x in auto_apns)))
     if auto_apn:
@@ -438,8 +490,15 @@ def auto_define(cid, n):
     return 'apn ' + apn
 
 
+def auto_spn(text):
+    if auto_step == 'spn':
+        w = text.split()
+        data = bytes.fromhex(w[1]) if w[0] == '9000' and len(w) > 1 else b''
+        auto_lookup(sim_name(b'\x90\0' + bytes([len(data)]) + data))
+
+
 def auto_input(g, i, d):
-    global ext_len, auto_step, auto_apns, auto_pos, auto_good, auto_imsi, lte_cell
+    global ext_len, auto_step, auto_apns, auto_pos, auto_good, auto_imsi, lte_cell, access
     if (g, i) == (0x0f, 0x3a) or (g, i) == (0x80, 0x01) and d[:2] == b'\x0f\x3a':
         ext_len = g == 0x0f
         if auto_step == 'ext_len':
@@ -456,11 +515,8 @@ def auto_input(g, i, d):
         if not imsi.isdigit() or len(imsi) < 6:
             return
         auto_imsi = imsi
-        auto_next('spn', msg_sim_read(0x6f46, 17))
-    elif (g, i) == (0x05, 0x05) and auto_step == 'spn':
-        auto_lookup(sim_name(d))
-    elif (g, i) == (0x80, 0x01) and d[:2] == b'\x05\x05' and auto_step == 'spn' and d[3:5] != b'\x00\x80':
-        auto_lookup('')
+        auto_next('spn', None, 20)
+        sim_request(auto_spn, msg_sim_io(0xb0, 0x6f46, b'\x3f\x00\x7f\xff', 0, 0, 17))
     elif (g, i) == (0x08, 0x05) and len(d) >= 3:
         # access technology; domain 2 = CS, 3 = PS, 1 = both; status 2 = home,
         # 6 = roaming, 4 = denied, 7 = limited service (others: no network)
@@ -468,6 +524,8 @@ def auto_input(g, i, d):
             reg_status[dom] = d[2]
         if d[0] in (0x20, 0x21) and d[2] in (2, 6):
             auto_good = True
+        if d[2] in (2, 6):
+            access = 'lte' if d[0] in (0x20, 0x21) else 'other'
         # cell and tracking area, little endian; the CP's own +CEREG gives 0001 as the area
         lte_cell = None
         if d[0] in (0x20, 0x21) and len(d) >= 13:
@@ -484,7 +542,7 @@ def auto_input(g, i, d):
 
 def auto_tick():
     global auto_pos
-    if auto_step is None or time.time() < auto_deadline:
+    if auto_step is None or time.monotonic() < auto_deadline:
         return
     if auto_step == 'sent':
         st = reg_status.values()
@@ -551,6 +609,7 @@ def sms_store(pdu):
 
 
 def sms_input(d):
+    global sms_count
     # type, message type, index on the SIM (le16, ffff: none), transaction
     # id, length, PDU
     if len(d) < 6 or not d[5] or len(d) < 6 + d[5]:
@@ -571,6 +630,7 @@ def sms_input(d):
         return
     ipc_send(msg_sms_report(tpid))
     if new:
+        sms_count += 1
         sms_recent.append(pdu)
         del sms_recent[:-32]
         for conn in list(sms_watchers):
@@ -591,6 +651,8 @@ radio_wait = None       # (conn, wanted phone state, mseq, deadline)
 screen = None
 last_signal = None
 lte_cell = None         # (tracking area, cell) on LTE, from the last registration notice
+access = None           # "lte" or "other", of the last registration
+sms_count = 0           # texts received since the start
 plmn = None             # the network's code, from its registration (0803)
 operator = None         # (network code, name)
 
@@ -603,7 +665,7 @@ def radio_set(conn, on):
     if state['phone'] == want:
         return reply(conn, 'ok')        # the CP refuses the state it is in (0x8005)
     # going to low power takes about 5 s: it leaves the network first
-    radio_wait = (conn, want, ipc_send(msg_phone_state(on)), time.time() + 20)
+    radio_wait = (conn, want, ipc_send(msg_phone_state(on)), time.monotonic() + 20)
 
 
 def radio_done(text):
@@ -724,11 +786,13 @@ def ussd_input(g, i, ty, aseq, d):
 
 
 def status_tick():
-    if aka_wait and time.time() > aka_wait[2]:
+    if sim_wait and time.monotonic() > sim_wait[1]:
+        sim_done('error no answer from the SIM')
+    if aka_wait and time.monotonic() > aka_wait[2]:
         aka_done('error no answer from the SIM')
-    if radio_wait and time.time() > radio_wait[3]:
+    if radio_wait and time.monotonic() > radio_wait[3]:
         radio_done('error no answer from the modem')
-    if ussd_wait and time.time() > ussd_wait[2]:
+    if ussd_wait and time.monotonic() > ussd_wait[2]:
         ussd_done('error no answer from the network')
     screen_tick()
 
@@ -787,7 +851,7 @@ def aka_input(g, i, ty, aseq, d):
 def sms_wait(step, seq):
     global sms_step, sms_seq, sms_deadline
     sms_step, sms_seq = step, seq
-    sms_deadline = time.time() + SMS_STEP_TIMEOUT[step]
+    sms_deadline = time.monotonic() + SMS_STEP_TIMEOUT[step]
 
 
 def sms_send_next():
@@ -837,7 +901,7 @@ def sms_send_input(g, i, ty, aseq, d):
 
 
 def sms_tick():
-    if sms_step and time.time() > sms_deadline:
+    if sms_step and time.monotonic() > sms_deadline:
         sms_sent('error no answer from the %s' % ('network' if sms_step == 'verdict' else 'modem'))
 
 
@@ -889,6 +953,33 @@ def call_list_input(d):
         calls_changed()
 
 
+# ------------------------------------------------------------ changes, for "watch"
+watchers = {}           # conn: what it was told last
+
+
+def snapshot():
+    return {'sim': state['sim'], 'radio': state['phone'], 'signal': last_signal,
+            'reg': (dict(reg_status), access, plmn, lte_cell, operator, spn),
+            'calls': (dict(state['voice']), dict(state['voice_num'])),
+            'data': dict(state['calls']), 'sms': sms_count}
+
+
+def watch_tick():
+    if not watchers:
+        return
+    now = snapshot()
+    for conn, old in list(watchers.items()):
+        lines = [k for k in now if not old or now[k] != old[k]]
+        watchers[conn] = now
+        if lines:
+            try:
+                conn.send(''.join(k + '\n' for k in lines).encode(), socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+            except BlockingIOError:
+                watchers[conn] = old        # later
+            except OSError:
+                del watchers[conn]
+
+
 # ------------------------------------------------------------ IPC input
 def ipc_input(b):
     global sms_smsc, last_signal, plmn, operator
@@ -900,12 +991,14 @@ def ipc_input(b):
     if (g, i) == (0x04, 0x02):                # a text: its content stays out of the log
         log('ipc 0402 t%d mseq %d aseq %d: %s ...' % (ty, ms, a, d[:6].hex(' ')))
         return sms_input(d)
-    if (g, i) in ((0x0a, 0x02), (0x0c, 0x08), (0x02, 0x06), (0x02, 0x02), (0x0c, 0x06), (0x05, 0x09)):
-        # the IMSI, USSD (balances), callers, keys
+    if (g, i) in ((0x0a, 0x02), (0x0c, 0x08), (0x02, 0x06), (0x02, 0x02), (0x0c, 0x06), (0x05, 0x09),
+                  (0x05, 0x05)):
+        # the IMSI, USSD (balances), callers, keys, files of the SIM
         log('ipc %02x%02x t%d mseq %d aseq %d: ...' % (g, i, ty, ms, a))
     else:
         log('ipc %02x%02x t%d mseq %d aseq %d: %s' % (g, i, ty, ms, a, d[:72].hex(' ')))
-    auto_input(g, i, d)
+    if not sim_input(g, i, a, d):
+        auto_input(g, i, d)
     sms_send_input(g, i, ty, a, d)
     ussd_input(g, i, ty, a, d)
     if (g, i) == (0x05, 0x01) and d:          # SIM (PIN) status
@@ -950,7 +1043,7 @@ def ipc_input(b):
         subprocess.run(['ip', 'addr', 'flush', 'dev', dev])
         subprocess.run(['ip', 'addr', 'add', ip + '/32', 'dev', dev])
         subprocess.run(['ip', 'link', 'set', dev, 'up'])
-        with open('/run/shannon-%s.dns' % dev, 'w') as f:
+        with open(os.path.join(os.path.dirname(SOCK), 'shannon-%s.dns' % dev), 'w') as f:
             f.write(''.join('nameserver %s\n' % x for x in dns))
         # the network's call servers, if "pdp ims" asked for them
         pcscf[cid] = [x for x in ('.'.join(map(str, d[o:o + 4])) for o in range(23, 35, 4))
@@ -1016,7 +1109,7 @@ def at_send_next():
     global at_buf, at_deadline
     at_buf = b''
     if at_queue:
-        at_deadline = time.time() + AT_TIMEOUT
+        at_deadline = time.monotonic() + AT_TIMEOUT
         os.write(rt, at_queue[0][1].encode() + b'\r')
         log('at <-', at_queue[0][1])
 
@@ -1085,7 +1178,9 @@ def command(conn, line):
         elif w == ['cell']:
             return reply(conn, 'lte %x %x' % lte_cell if lte_cell else 'none')
         elif w == ['operator']:
-            return reply(conn, operator[1] if operator and operator[0] == plmn else 'none')
+            # networks don't have to send it; at home the SIM's is right too
+            home = 2 in (reg_status.get(2), reg_status.get(3))
+            return reply(conn, operator[1] if operator and operator[0] == plmn else home and spn or 'none')
         elif w == ['ussd', 'cancel']:
             s = ipc_send(msg_ussd(3))
             if ussd_wait:
@@ -1094,7 +1189,7 @@ def command(conn, line):
             if ussd_wait:
                 return reply(conn, 'error busy')
             text = line.split(None, 2)[2]
-            ussd_wait = (conn, ipc_send(msg_ussd(1 if w[1] == 'new' else 2, text)), time.time() + 60)
+            ussd_wait = (conn, ipc_send(msg_ussd(1 if w[1] == 'new' else 2, text)), time.monotonic() + 60)
             return
         elif w[0] == 'mobiledata':
             s = ipc_send(msg_mobile_data(w[1] == 'on'))
@@ -1115,8 +1210,22 @@ def command(conn, line):
             rand, autn = bytes.fromhex(w[1]), bytes.fromhex(w[2])
             if len(rand) != 16 or len(autn) != 16:
                 raise ValueError('RAND and AUTN have 16 bytes')
-            aka_wait = (conn, ipc_send(msg_aka(rand, autn)), time.time() + 15)
+            aka_wait = (conn, ipc_send(msg_aka(rand, autn)), time.monotonic() + 15)
             return
+        elif w[0] == 'sim':
+            m = msg_sim_io(int(w[1], 16), int(w[2], 16), bytes.fromhex(w[3].replace('-', '')),
+                           *(int(x, 16) for x in w[4:7]), bytes.fromhex(w[7]) if len(w) > 7 else b'')
+            return sim_request(conn, m)
+        elif w == ['imsi']:
+            return reply(conn, auto_imsi if auto_imsi and state['sim'] != 0x80 else 'none')
+        elif w == ['reg']:
+            return reply(conn, '%s %s %s %s %s' % (
+                reg_status.get(2, '-'), reg_status.get(3, '-'), access or '-',
+                plmn.decode(errors='replace').strip('#\0 ') or '-' if plmn else '-',
+                '%x %x' % lte_cell if lte_cell else '- -'))
+        elif w == ['watch']:
+            watchers[conn] = None
+            return watch_tick()
         elif w[:2] == ['pdp', 'lte']:
             s = ipc_send(msg_lte_attach(int(w[2]), apn_arg(w[3]), login_args(w[4:])))
             auto_apn = False
@@ -1195,11 +1304,12 @@ boot = boot_cp() if RADIO else None
 
 while True:
     r, _, _ = select.select([ipc, rfs, rt, srv] + list(clients), [], [], 1)
-    if at_queue and time.time() > at_deadline:
+    if at_queue and time.monotonic() > at_deadline:
         at_done(at_buf.decode(errors='replace') + '\n(timeout)')
     sms_tick()
     status_tick()
     auto_tick()
+    watch_tick()
     for f in r:
         if f == srv:
             c, _ = srv.accept()
@@ -1213,6 +1323,7 @@ while True:
                 del clients[f]
                 sms_watchers.discard(f)
                 call_watchers.discard(f)
+                watchers.pop(f, None)
                 # drop its queued AT commands (not the one already sent)
                 at_queue[1:] = [q for q in at_queue[1:] if q[0] != f]
                 sms_queue[1:] = [q for q in sms_queue[1:] if q[0] != f]
@@ -1239,3 +1350,4 @@ while True:
                 rfs_input(b)
             else:
                 at_input(b)
+            watch_tick()

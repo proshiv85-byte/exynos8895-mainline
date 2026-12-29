@@ -139,9 +139,10 @@ normal playback and capture, so it doesn't need the CP's call audio path.
 `tools/modem/imsd.py` is the client, `imsc` its command line:
 
     AUDIO_USER=<who runs PulseAudio> python3 tools/modem/imsd.py &
-    tools/modem/imsc status | dial <number> | answer | hangup
+    tools/modem/imsc status | dial <number> | answer | hangup | dtmf <keys>
 
-It needs shannond and ModemManager running (the IMSI and IMEI come from
+On Android the dialer drives it through a radio service, see
+[android/aosp](../android/aosp/README.md). On Linux it needs shannond and ModemManager running (the IMSI and IMEI come from
 there), `CONFIG_XFRM_USER`, `CONFIG_INET_ESP` and `CONFIG_CRYPTO_NULL` in the
 kernel (in `config/exynos8895.fragment`), iproute2, the PulseAudio tools,
 opencore-amr, and vo-amrwbenc for HD voice (`libvo-amrwbenc.so.0`, installed
@@ -166,11 +167,15 @@ How a registration goes:
   rings the phone over the older network.
 
 The microphones are quiet, and Samsung's call software raises the level; imsd
-has a level control for that (up to 24 dB). It logs the level of the speech at
+has a level control for that (up to 32 dB, after a 150 Hz high-pass). It logs the level of the speech at
 the end of a call.
 
-Limits: IPv4 only, one call at a time, no ringing or dialer, no key presses
-during a call, no handover to the older networks, and no emergency calls
+When the SIM answers a challenge with a resynchronisation (its counter is ahead
+of the network's), its AUTS goes back in another REGISTER, and the network sends
+a new challenge (RFC 3310).
+
+Limits: IPv4 only, one call at a time, no ringing or dialer on Linux, no
+handover to the older networks, and no emergency calls
 (`imsc` refuses the numbers it knows). Tested on one network.
 
 ## ModemManager
