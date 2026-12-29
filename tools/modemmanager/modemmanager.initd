@@ -2,7 +2,9 @@
 # ModemManager for OpenRC (ARMtix has no service package for it)
 description="Mobile broadband modem manager"
 command=/usr/bin/ModemManager
-command_args="${MM_ARGS}"
+# Keep the modem over a sleep. By default ModemManager drops it before and adds
+# it again, disabled, after: NetworkManager would enable it, without it nobody does
+command_args="${MM_ARGS:---test-quick-suspend-resume}"
 command_background=yes
 pidfile=/run/ModemManager.pid
 
