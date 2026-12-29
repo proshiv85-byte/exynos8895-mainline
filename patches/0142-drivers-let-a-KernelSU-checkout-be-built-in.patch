@@ -1,7 +1,7 @@
 From 9b187770c59da9e1487211e2b688a88775cae7d0 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Tue, 22 Dec 2026 15:34:08 +0200
-Subject: [PATCH 142/152] drivers: let a KernelSU checkout be built in
+Subject: [PATCH 142/163] drivers: let a KernelSU checkout be built in
 
 Source drivers/kernelsu/Kconfig when a KernelSU checkout is linked there,
 and an empty Kconfig otherwise. Nothing changes for builds without it. The

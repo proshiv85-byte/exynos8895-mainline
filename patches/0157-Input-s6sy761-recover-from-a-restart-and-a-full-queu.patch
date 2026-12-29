@@ -1,0 +1,223 @@
+From 34e4c94c30a6a716ba4c0446725a9c2ac6529e8b Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 13:06:14 +0000
+Subject: [PATCH 157/163] Input: s6sy761 - recover from a restart and a full
+ queue, one frame per report
+
+The controller's status events were ignored:
+- after its watchdog restarts it, it waits for SENSE_ON, so touch was dead
+  until the next resume. Lift all fingers and set it up again;
+- when its event queue is full, release events are lost and fingers stay
+  down. Lift all fingers. With more events left than fit in one read, the
+  handler returned without clearing them: clear the queue.
+Also lift the fingers for system sleep, after which no release comes.
+
+Report all fingers of one read in a single frame instead of one frame each,
+unless a finger has two events in it (a quick tap).
+
+The vendor driver does all of this.
+
+On a Galaxy S8 the controller's watchdog restarts it about 1.8 s after the
+screen goes off (46 of 50 times).
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/input/touchscreen/s6sy761.c | 98 +++++++++++++++++++++++++----
+ 1 file changed, 85 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+index fb2e7dba9..48e0358f1 100644
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -32,8 +32,15 @@
+ #define S6SY761_EVENT_INFO		0x02
+ #define S6SY761_EVENT_VENDOR_INFO	0x07
+ 
++#define S6SY761_EVENT_ERROR		0x01
++
+ /* info */
+ #define S6SY761_INFO_BOOT_COMPLETE	0x00
++/* its first data byte: the controller's watchdog restarted it */
++#define S6SY761_BOOT_WATCHDOG		0x20
++
++/* error */
++#define S6SY761_ERROR_QUEUE_FULL	0x01
+ 
+ /* firmware status */
+ #define S6SY761_FW_OK			0x80
+@@ -145,6 +152,26 @@ static int s6sy761_read_events(struct s6sy761_data *sdata, u16 n_events)
+ 	return ret == ARRAY_SIZE(msgs) ? 0 : -EIO;
+ }
+ 
++/* end of a frame */
++static void s6sy761_sync(struct s6sy761_data *sdata)
++{
++	/* emits BTN_TOUCH; without it Android treats the contacts as hovering */
++	input_mt_sync_frame(sdata->input);
++	input_sync(sdata->input);
++}
++
++/* lift all fingers: their release events are lost, or won't come */
++static void s6sy761_release_all(struct s6sy761_data *sdata)
++{
++	int i;
++
++	for (i = 0; i < sdata->tx_channel; i++) {
++		input_mt_slot(sdata->input, i);
++		input_mt_report_slot_inactive(sdata->input);
++	}
++	s6sy761_sync(sdata);
++}
++
+ static void s6sy761_report_coordinates(struct s6sy761_data *sdata,
+ 				       u8 *event, u8 tid)
+ {
+@@ -175,10 +202,6 @@ static void s6sy761_report_coordinates(struct s6sy761_data *sdata,
+ 	input_report_abs(sdata->input, ABS_MT_TOUCH_MAJOR, major);
+ 	input_report_abs(sdata->input, ABS_MT_TOUCH_MINOR, minor);
+ 	input_report_abs(sdata->input, ABS_MT_PRESSURE, z);
+-
+-	/* emits BTN_TOUCH; without it Android treats the contacts as hovering */
+-	input_mt_sync_frame(sdata->input);
+-	input_sync(sdata->input);
+ }
+ 
+ static void s6sy761_report_release(struct s6sy761_data *sdata,
+@@ -186,12 +209,11 @@ static void s6sy761_report_release(struct s6sy761_data *sdata,
+ {
+ 	input_mt_slot(sdata->input, tid);
+ 	input_mt_report_slot_state(sdata->input, MT_TOOL_FINGER, false);
+-
+-	input_mt_sync_frame(sdata->input);
+-	input_sync(sdata->input);
+ }
+ 
+-static void s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event)
++/* @seen: the fingers with an event since the last frame */
++static void s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event,
++				       u16 *seen)
+ {
+ 	u8 tid;
+ 	u8 touch_state;
+@@ -202,6 +224,13 @@ static void s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event)
+ 	tid = ((event[0] & S6SY761_MASK_TID) >> 2) - 1;
+ 	touch_state = (event[0] & S6SY761_MASK_TOUCH_STATE) >> 6;
+ 
++	/* a second event of the same finger, such as its release: a new frame */
++	if (*seen & BIT(tid)) {
++		s6sy761_sync(sdata);
++		*seen = 0;
++	}
++	*seen |= BIT(tid);
++
+ 	switch (touch_state) {
+ 
+ 	case S6SY761_TS_NONE:
+@@ -216,8 +245,39 @@ static void s6sy761_handle_coordinates(struct s6sy761_data *sdata, u8 *event)
+ 	}
+ }
+ 
++static int s6sy761_command(struct s6sy761_data *sdata, u8 cmd);
++
++static void s6sy761_handle_status(struct s6sy761_data *sdata, u8 *event)
++{
++	u8 type = (event[0] >> 2) & 0xf;
++
++	if (type == S6SY761_EVENT_ERROR &&
++	    event[1] == S6SY761_ERROR_QUEUE_FULL) {
++		dev_warn_ratelimited(&sdata->client->dev, "event queue full\n");
++		s6sy761_release_all(sdata);
++	} else if (type == S6SY761_EVENT_INFO &&
++		   event[1] == S6SY761_INFO_BOOT_COMPLETE &&
++		   event[2] == S6SY761_BOOT_WATCHDOG) {
++		/* it waits for SENSE_ON, with its default functions */
++		dev_warn_ratelimited(&sdata->client->dev,
++				     "the controller restarted itself\n");
++		s6sy761_release_all(sdata);
++
++		guard(mutex)(&sdata->input->mutex);
++
++		if (!input_device_enabled(sdata->input))
++			return;
++		i2c_smbus_write_word_data(sdata->client, S6SY761_TOUCH_FUNCTION,
++					  S6SY761_MASK_TOUCH |
++					  S6SY761_MASK_PALM |
++					  S6SY761_MASK_WET);
++		s6sy761_command(sdata, S6SY761_SENSE_ON);
++	}
++}
++
+ static void s6sy761_handle_events(struct s6sy761_data *sdata, u8 n_events)
+ {
++	u16 seen = 0;
+ 	int i;
+ 
+ 	for (i = 0; i < n_events; i++) {
+@@ -225,21 +285,25 @@ static void s6sy761_handle_events(struct s6sy761_data *sdata, u8 n_events)
+ 		u8 event_id = event[0] & S6SY761_MASK_EID;
+ 
+ 		if (!event[0])
+-			return;
++			break;
+ 
+ 		switch (event_id) {
+ 
+ 		case S6SY761_EVENT_ID_COORDINATE:
+-			s6sy761_handle_coordinates(sdata, event);
++			s6sy761_handle_coordinates(sdata, event, &seen);
+ 			break;
+ 
+ 		case S6SY761_EVENT_ID_STATUS:
++			s6sy761_handle_status(sdata, event);
+ 			break;
+ 
+ 		default:
+ 			break;
+ 		}
+ 	}
++
++	/* one frame for all fingers of a report */
++	s6sy761_sync(sdata);
+ }
+ 
+ static irqreturn_t s6sy761_irq_handler(int irq, void *dev)
+@@ -253,7 +317,7 @@ static irqreturn_t s6sy761_irq_handler(int irq, void *dev)
+ 					    S6SY761_EVENT_SIZE,
+ 					    sdata->data);
+ 	if (ret < 0) {
+-		dev_err(&sdata->client->dev, "failed to read events\n");
++		dev_err_ratelimited(&sdata->client->dev, "failed to read events\n");
+ 		return IRQ_HANDLED;
+ 	}
+ 
+@@ -261,13 +325,19 @@ static irqreturn_t s6sy761_irq_handler(int irq, void *dev)
+ 		return IRQ_HANDLED;
+ 
+ 	n_events = sdata->data[7] & S6SY761_MASK_LEFT_EVENTS;
+-	if (unlikely(n_events > S6SY761_EVENT_COUNT - 1))
++	if (unlikely(n_events > S6SY761_EVENT_COUNT - 1)) {
++		/* more than fits: start afresh, as the vendor driver does */
++		dev_warn_ratelimited(&sdata->client->dev,
++				     "event queue overflow (%u left)\n", n_events);
++		s6sy761_command(sdata, S6SY761_CLEAR_EVENT_STACK);
++		s6sy761_release_all(sdata);
+ 		return IRQ_HANDLED;
++	}
+ 
+ 	if (n_events) {
+ 		ret = s6sy761_read_events(sdata, n_events);
+ 		if (ret < 0) {
+-			dev_err(&sdata->client->dev, "failed to read events\n");
++			dev_err_ratelimited(&sdata->client->dev, "failed to read events\n");
+ 			return IRQ_HANDLED;
+ 		}
+ 	}
+@@ -656,6 +726,8 @@ static int s6sy761_suspend(struct device *dev)
+ 		disable_irq(sdata->client->irq);
+ 		sdata->irq_off = true;
+ 	}
++	/* no release events once the supplies are off */
++	s6sy761_release_all(sdata);
+ 
+ 	return s6sy761_supplies(sdata, false);
+ }

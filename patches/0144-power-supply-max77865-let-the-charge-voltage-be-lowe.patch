@@ -1,7 +1,7 @@
 From 698bfc0bb978a2b2bf4755222bf2ae6a90a6a97d Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Wed, 16 Dec 2026 23:29:34 +0000
-Subject: [PATCH 144/152] power: supply: max77865: let the charge voltage be
+Subject: [PATCH 144/163] power: supply: max77865: let the charge voltage be
  lowered
 
 Samsung charges an aged battery to a lower voltage (on the Galaxy S8 4.35 V

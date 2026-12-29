@@ -1,0 +1,145 @@
+From 250856a064bd08d54056b6c26a1c52bb4d0cdf68 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 13:06:13 +0000
+Subject: [PATCH 155/163] Input: s6sy761 - survive a failed resume and a shared
+ interrupt
+
+When a resume failed, the interrupt stayed disabled and the next suspend
+disabled it, and the supplies, a second time. The counts never came right
+again, so touch stayed dead until the driver was bound anew. Remember both
+states, and switch the controller off after a failed resume, so that the next
+one starts it from scratch.
+
+Don't touch the interrupt in the devm action: on removal it has been freed by
+then, and after a failed probe it was never requested by this driver, but may
+be that of another controller described on the same line.
+
+Found by reading; a failing resume was not provoked.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/input/touchscreen/s6sy761.c | 63 +++++++++++++++++++++--------
+ 1 file changed, 46 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+index af8333fe9..fb2e7dba9 100644
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -109,6 +109,9 @@ struct s6sy761_data {
+ 
+ 	u8 data[S6SY761_EVENT_SIZE * S6SY761_EVENT_COUNT];
+ 
++	bool powered;			/* we hold the supplies */
++	bool irq_off;			/* disabled by our suspend */
++
+ 	u16 devid;
+ 	u8 tx_channel;
+ };
+@@ -328,6 +331,28 @@ static struct attribute *s6sy761_sysfs_attrs[] = {
+ };
+ ATTRIBUTE_GROUPS(s6sy761_sysfs);
+ 
++static int s6sy761_supplies(struct s6sy761_data *sdata, bool on)
++{
++	int ret;
++
++	if (sdata->powered == on)
++		return 0;
++	if (on)
++		ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
++					    sdata->regulators);
++	else
++		ret = regulator_bulk_disable(ARRAY_SIZE(sdata->regulators),
++					     sdata->regulators);
++	if (ret)
++		dev_err(&sdata->client->dev, "switching the supplies %s failed: %d\n",
++			on ? "on" : "off", ret);
++	else
++		sdata->powered = on;
++
++	return ret;
++}
++
++/* may leave the supplies on when it fails: the caller switches them off */
+ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ {
+ 	u8 buffer[S6SY761_EVENT_SIZE];
+@@ -336,12 +361,9 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ 	unsigned int cycled = 0;
+ 	int ret, tries;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
+-				    sdata->regulators);
+-	if (ret) {
+-		dev_err(&sdata->client->dev, "enabling the supplies failed: %d\n", ret);
++	ret = s6sy761_supplies(sdata, true);
++	if (ret)
+ 		return ret;
+-	}
+ 
+ again:
+ 	msleep(140);
+@@ -386,11 +408,9 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ 			dev_info(&sdata->client->dev,
+ 				 "no boot-complete event (ret %d, event 0x%x, info 0x%x), power cycling (%u ms off)\n",
+ 				 ret, event, ret < 0 ? 0 : buffer[1], off_ms[cycled]);
+-			regulator_bulk_disable(ARRAY_SIZE(sdata->regulators),
+-					       sdata->regulators);
++			s6sy761_supplies(sdata, false);
+ 			msleep(off_ms[cycled]);
+-			ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
+-						    sdata->regulators);
++			ret = s6sy761_supplies(sdata, true);
+ 			if (ret)
+ 				return ret;
+ 			cycled++;
+@@ -516,11 +536,12 @@ static int s6sy761_hw_init(struct s6sy761_data *sdata,
+ 
+ static void s6sy761_power_off(void *data)
+ {
+-	struct s6sy761_data *sdata = data;
+-
+-	disable_irq(sdata->client->irq);
+-	regulator_bulk_disable(ARRAY_SIZE(sdata->regulators),
+-						sdata->regulators);
++	/*
++	 * Not the interrupt: on removal it has been freed by now, and after a
++	 * failed probe it was never ours, but may be that of another
++	 * controller described on the same line.
++	 */
++	s6sy761_supplies(data, false);
+ }
+ 
+ static int s6sy761_probe(struct i2c_client *client)
+@@ -630,9 +651,13 @@ static int s6sy761_suspend(struct device *dev)
+ {
+ 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+ 
+-	s6sy761_power_off(sdata);
++	/* still off if the last resume failed */
++	if (!sdata->irq_off) {
++		disable_irq(sdata->client->irq);
++		sdata->irq_off = true;
++	}
+ 
+-	return 0;
++	return s6sy761_supplies(sdata, false);
+ }
+ 
+ static int s6sy761_resume(struct device *dev)
+@@ -641,10 +666,14 @@ static int s6sy761_resume(struct device *dev)
+ 	int err;
+ 
+ 	err = s6sy761_power_on(sdata);
+-	if (err)
++	if (err) {
++		/* off, so that the next resume starts it from scratch */
++		s6sy761_supplies(sdata, false);
+ 		return err;
++	}
+ 
+ 	enable_irq(sdata->client->irq);
++	sdata->irq_off = false;
+ 
+ 	guard(mutex)(&sdata->input->mutex);
+ 

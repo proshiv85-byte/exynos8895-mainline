@@ -1,0 +1,35 @@
+From 1ac6e948a1f52545a5f0b687cd02fe98cfaba007 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 20 Dec 2026 19:33:33 +0000
+Subject: [PATCH 161/163] interconnect: exynos: queue the PM QoS update only
+ when the level changes
+
+Every bandwidth request of every consumer calls .set(), on the Exynos8895
+one per CPU frequency change, and each queued a high-priority work item even
+when the node's level stayed the same: about 1500 wake-ups a second while
+the phone is in use, 12 a second with the screen off. Queue the work only
+when the requested level changes; the work applies the latest one.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/interconnect/samsung/exynos.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/interconnect/samsung/exynos.c b/drivers/interconnect/samsung/exynos.c
+index 47c425b05..9e990981b 100644
+--- a/drivers/interconnect/samsung/exynos.c
++++ b/drivers/interconnect/samsung/exynos.c
+@@ -53,6 +53,13 @@ static void exynos_icc_qos_work(struct work_struct *work)
+ 
+ static void exynos_icc_set_min_freq(struct exynos_icc_priv *priv, s32 freq)
+ {
++	/*
++	 * .set() runs for every bandwidth request of every consumer (each CPU
++	 * frequency change with OPP bandwidths): only wake the work up when
++	 * this node's level changes. The work always applies the latest one.
++	 */
++	if (READ_ONCE(priv->min_freq) == freq)
++		return;
+ 	WRITE_ONCE(priv->min_freq, freq);
+ 	queue_work(system_highpri_wq, &priv->qos_work);
+ }

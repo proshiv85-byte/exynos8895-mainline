@@ -1,0 +1,56 @@
+From 87458aecedb1e9dfa3050eb1b64cee71fe45d0de Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Fri, 25 Dec 2026 17:44:46 +0000
+Subject: [PATCH 158/163] drm/panfrost: use the AARCH64_4K page table format on
+ Exynos8895
+
+The Mali-G71 of the Exynos8895 is not coherent with the CPUs. With the Mali
+LPAE page table format, io-pgtable-arm marks every page outer shareable, no
+matter whether the GPU is coherent. On this SoC the GPU then sometimes reads
+old data: textures get one 64-byte line of old content, and jobs fail with
+INSTR_INVALID_ENC or DATA_INVALID_FAULT.
+
+A test that uploads small textures while it moves between CPU cores got wrong
+pixels in 17 of 20 runs. With the same format but inner shareable pages it was
+0 of 20, and with AARCH64_4K, which keeps the shareability inside a GPU that
+isn't coherent, 0 of 20 as well. The uploaded data was right in memory, so the
+old data probably comes from snooping the CPU caches.
+
+Samsung's driver uses the AARCH64_4K format on this GPU, too.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/gpu/drm/panfrost/panfrost_drv.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/gpu/drm/panfrost/panfrost_drv.c b/drivers/gpu/drm/panfrost/panfrost_drv.c
+index 36cc2e67a..94781ccfd 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_drv.c
++++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
+@@ -1153,6 +1153,18 @@ static const struct panfrost_compatible mediatek_mt8370_data = {
+ 	.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),
+ };
+ 
++/*
++ * The GPU is not coherent, but the Mali LPAE format marks its pages outer
++ * shareable all the same, and it then sometimes reads old data.
++ */
++static const struct panfrost_compatible exynos8895_data = {
++	.num_supplies = ARRAY_SIZE(default_supplies) - 1,
++	.supply_names = default_supplies,
++	.num_pm_domains = 1, /* optional */
++	.pm_domain_names = NULL,
++	.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),
++};
++
+ static const struct of_device_id dt_match[] = {
+ 	/* Set first to probe before the generic compatibles */
+ 	{ .compatible = "amlogic,meson-gxm-mali",
+@@ -1178,6 +1190,7 @@ static const struct of_device_id dt_match[] = {
+ 	{ .compatible = "mediatek,mt8188-mali", .data = &mediatek_mt8188_data },
+ 	{ .compatible = "mediatek,mt8192-mali", .data = &mediatek_mt8192_data },
+ 	{ .compatible = "mediatek,mt8370-mali", .data = &mediatek_mt8370_data },
++	{ .compatible = "samsung,exynos8895-mali", .data = &exynos8895_data },
+ 	{ .compatible = "allwinner,sun50i-h616-mali", .data = &default_pm_rt_data },
+ 	{}
+ };

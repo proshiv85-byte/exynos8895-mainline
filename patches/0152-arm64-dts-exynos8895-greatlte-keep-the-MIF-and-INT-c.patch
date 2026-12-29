@@ -1,7 +1,7 @@
 From 496a7de7b7e4a4862e2697a80f13ee28f46257b0 Mon Sep 17 00:00:00 2001
 From: proshiv85-byte <proshiv85@gmail.com>
 Date: Sun, 27 Dec 2026 18:57:30 +0200
-Subject: [PATCH 152/152] arm64: dts: exynos8895-greatlte: keep the MIF and INT
+Subject: [PATCH 152/163] arm64: dts: exynos8895-greatlte: keep the MIF and INT
  clocks at boot rate
 
 The first Note 8 to boot this kernel hung at 0.8 s, right after the first

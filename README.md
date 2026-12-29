@@ -28,7 +28,7 @@ As tested on the S8+:
 |---|---|
 | CPUs (8 cores), RAM (the banks S-Boot reports: 3.5 GB usable on the S8+) | works, idle cores are powered down |
 | CPU frequency scaling | works: A53 455–1690 MHz, Mongoose 741–2314 MHz, via the APM firmware (needs the DVFS plugin, see below) |
-| Memory and bus frequency scaling | works: memory 208–1794 MHz, internal bus 178–667 MHz, requested by the CPU and GPU frequencies (Samsung's tables). Much faster graphics on the S8, where the memory otherwise stayed slow; on the S8+ the bootloader leaves it at full speed, so there it lowers the idle memory clock, with sustained throughput unchanged |
+| Memory and bus frequency scaling | works: memory 286–1794 MHz, internal bus 178–667 MHz, requested by the CPU and GPU frequencies (Samsung's tables). Much faster graphics on the S8, where the memory otherwise stayed slow; on the S8+ the bootloader leaves it at full speed, so there it lowers the idle memory clock, with sustained throughput unchanged |
 | GPU (Mali-G71 MP20) | works: `panfrost` + Mesa (OpenGL ES 3.1, OpenGL 3.1, reported as 3.3 for apps, see Rootfs notes), DVFS 260–546 MHz, sway renders on it |
 | WiFi (BCM4361) | works: scan and connect, 2.4 + 5 GHz, via `brcmfmac` (needs the Samsung firmware, see below). Keeps its firmware and the connection through suspend; with `iw phy0 wowlan enable any`, unicast traffic (a ping) wakes the phone, broadcasts don't |
 | Thermal | works: CPU, GPU and ISP sensors, CPUs throttle at 80 °C (big) / 90 °C (little), shutdown at 115 °C; battery, charger and USB connector thermistors |
@@ -36,7 +36,7 @@ As tested on the S8+:
 | Display | works: DRM driver (`exynosdrm`), GPU buffers flipped straight to the panel at 60 Hz; brightness (`/sys/class/backlight/panel`), screen off (`swaymsg "output * power off"`) |
 | Touchscreen (STM FTS8) | works |
 | Buttons | works |
-| UFS storage | works (HS-G3, 2 lanes), verified reads/writes |
+| UFS storage | works (HS-G3, 2 lanes), verified reads/writes. The link sleeps 150 ms after the last request (`clkgate_enable` and `clkgate_delay_ms` in sysfs), about 130 mA less from the battery with the screen off |
 | USB device mode | works, high-speed (RNDIS/NCM/... via configfs). SuperSpeed (USB 3) support is in the PHY driver but untested: no USB 3 cable at hand yet |
 | Battery fuel gauge | works (MAX77865 FG, `max17042` driver) |
 | Charging | works: computer port 500 mA, charging port (CDP) 1.5 A, wall charger 2.1 A, Quick Charge 2.0 chargers at 9 V (1.65 A in, 2.5 A to the battery), slower or stopped when the battery is too cold or too hot. USB PD (up to 15 W) and Type-C 1.5 / 3 A are in but untested; no Samsung AFC yet |

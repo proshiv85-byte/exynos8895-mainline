@@ -1,0 +1,36 @@
+From 4968b476f59a3832d65300e4f91b82766cd91418 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 21 Dec 2026 19:48:41 +0000
+Subject: [PATCH 163/163] scsi: ufs: exynos: exynos8895: idle the link between
+ requests
+
+Samsung's driver puts the link into hibern8 and stops the controller's
+clocks 150 ms after the last request. Ours never does, so the link stays
+in fast mode all day. Set the same two capabilities as gs101. The core
+adds clkgate_enable and clkgate_delay_ms in sysfs.
+
+Tested on a Galaxy S8, whose root filesystem is on it: about 110 mA less from
+the battery, awake with the screen off.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/ufs/host/ufs-exynos.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/drivers/ufs/host/ufs-exynos.c b/drivers/ufs/host/ufs-exynos.c
+index bb2bf67a6..5fc1ca0ab 100644
+--- a/drivers/ufs/host/ufs-exynos.c
++++ b/drivers/ufs/host/ufs-exynos.c
+@@ -2071,6 +2071,12 @@ static int exynos8895_ufs_drv_init(struct exynos_ufs *ufs)
+ 	reg = hci_readl(ufs, HCI_IOP_ACG_DISABLE);
+ 	hci_writel(ufs, reg & ~HCI_IOP_ACG_DISABLE_EN, HCI_IOP_ACG_DISABLE);
+ 
++	/*
++	 * Put the link into hibern8 and stop the clocks between requests, as
++	 * Samsung does. By software only: hardware auto-hibern8 is broken here.
++	 */
++	hba->caps |= UFSHCD_CAP_CLK_GATING | UFSHCD_CAP_HIBERN8_WITH_CLK_GATING;
++
+ 	return exynos_ufs_shareability(ufs);
+ }
+ 
