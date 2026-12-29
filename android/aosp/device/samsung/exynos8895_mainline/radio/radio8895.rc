@@ -1,0 +1,23 @@
+# The modem: shannond boots the CP and talks to it, imsd makes VoLTE calls,
+# the radio service is Android's side of both (modem.sh)
+on post-fs-data
+    mkdir /data/vendor/radio8895 0700 root root
+    mkdir /dev/radio8895 0700 root root
+
+service vendor.shannond /system/bin/sh /system_ext/etc/radio8895/modem.sh shannond
+    class main
+    user root
+    group root radio inet net_admin net_raw wakelock
+    seclabel u:r:su:s0
+
+service vendor.imsd /system/bin/sh /system_ext/etc/radio8895/modem.sh imsd
+    class main
+    user root
+    group root radio inet net_admin net_raw audio wakelock
+    seclabel u:r:su:s0
+
+service vendor.radio8895 /vendor/bin/hw/android.hardware.radio-service.exynos8895
+    class main
+    user root
+    group root radio
+    seclabel u:r:su:s0

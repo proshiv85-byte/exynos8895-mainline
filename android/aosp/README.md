@@ -24,7 +24,9 @@ own device tree, [`device/samsung/exynos8895_mainline`](device/samsung/exynos889
   devices ([`sensors`](device/samsung/exynos8895_mainline/sensors)), Samsung's
   `lhd` in a chroot ([`shub`](device/samsung/exynos8895_mainline/shub)),
   `bt-addr` ([`bt`](device/samsung/exynos8895_mainline/bt)), the codec routing
-  ([`audio`](device/samsung/exynos8895_mainline/audio))
+  ([`audio`](device/samsung/exynos8895_mainline/audio)), and a radio service
+  ([`radio`](device/samsung/exynos8895_mainline/radio)) in front of the modem
+  and VoLTE daemons of [`tools/modem`](../../tools/modem)
 
 ## Status
 
@@ -33,11 +35,13 @@ own device tree, [`device/samsung/exynos8895_mainline`](device/samsung/exynos889
 | Display, touch, GPU | works; every frame is GPU-composed (one plane for drm_hwcomposer) |
 | Wi-Fi | works |
 | Bluetooth | works: pairing, A2DP headphones |
-| Audio | loudspeaker and main mic work; headphones untested; no call audio |
+| Audio | loudspeaker and main mic work; headphones untested; earpiece in calls |
 | Sensors | works: auto-rotate, auto-brightness, proximity |
 | Charging, USB (adb) | works; Android's suspend drops the USB connection (no VBUS wakelock): `settings put global stay_on_while_plugged_in 7` |
 | Cameras | rear (12 MP sensor, binned to 2016x1512) and front (1632x1224) at 30 fps through the hardware ISP, autofocus, tap to focus; video 1080p (rear) and 720p (front) with sound, 15 fps in the dark with the front camera |
-| Modem, NFC, fingerprint | not yet |
+| Modem | works on the S8+: SIM, LTE, mobile data, and calls over VoLTE from the dialer (earpiece, loudspeaker). Outgoing and incoming calls and texts tested on one network. No hold or second call. Without VoLTE there are no calls, and **emergency calls have no sound** |
+| Vibration | own HAL on the PMIC's motor ([`vibrator`](device/samsung/exynos8895_mainline/vibrator)); the service was tried on its own, not in a full build yet |
+| NFC, fingerprint | not yet |
 
 ## Building
 
@@ -62,12 +66,18 @@ flashed `vendor.img` replaces: collect them first.
 ## Flashing (from TWRP)
 
     OUT=<aosp>/out/target/product/exynos8895_mainline
-    adb push $OUT/system.img $OUT/vendor.img $OUT/boot-sboot.img /data/
+    adb push $OUT/vendor.img $OUT/boot-sboot.img /tmp/
     adb shell 'P=/dev/block/platform/11120000.ufs/by-name
-               simg2img /data/system.img $P/SYSTEM &&
-               simg2img /data/vendor.img $P/VENDOR &&
-               dd if=/data/boot-sboot.img of=$P/BOOT bs=1M &&
-               rm /data/*.img'
+               simg2img /tmp/vendor.img $P/VENDOR &&
+               dd if=/tmp/boot-sboot.img of=$P/BOOT bs=1M &&
+               rm /tmp/*.img'
+    adb push $OUT/system.img /tmp/
+    adb shell 'P=/dev/block/platform/11120000.ufs/by-name
+               simg2img /tmp/system.img $P/SYSTEM &&
+               rm /tmp/system.img'
+
+`/tmp` is in memory: once Android has used `/data`, the 4.4 kernel of TWRP can't
+mount it for writing (fs-verity), and files pushed to `/data` are lost.
 
 `system.img` and `vendor.img` are sparse images: write them with `simg2img` or
 TWRP's Install Image, not with `dd`.
@@ -136,6 +146,18 @@ Things that are not obvious from the device tree:
   loads it apart from the others and starts the camera provider when done.
   The camera provider picks the orientation of the rear sensor by model: the
   S8's is mounted 180 degrees from the S8+'s.
+- **Modem:** `shannond.py` and `imsd.py` run on AOSP's own Python
+  (`py3-launcher64`, the standard library in one zip), started by
+  `radio/modem.sh`. The radio service shows VoLTE calls to Android as ordinary
+  calls, so there is no ImsService. The modem works on a copy of the NV data in
+  `/data/vendor/radio8895` (logs there too); EFS is only read. The call's sound
+  is a normal AAudio stream (`ims-audio`), and the audio HAL sets the card's
+  `Output` control for earpiece or loudspeaker
+  (`patches/hardware_interfaces.patch`).
+- **Camera power:** the rear camera's lens, sensor, companion and OIS share their
+  power, and an open lens device keeps all of it on. libcamera only opens it
+  while the camera is in use (`tools/libcamera/0007-*.patch`); before that the
+  idle phone hissed and buzzed quietly.
 - **Recording profiles:** zygote caches `media_profiles_V1_0.xml`; after a
   change only a restart of the framework shows it to apps.
 - **Heap:** without a dalvik heap profile ART runs with 16 MB and apps crash
@@ -146,12 +168,13 @@ Things that are not obvious from the device tree:
 
 ## Open
 
-- headphones, call audio
+- headphones
 - hardware composition (DECON windows as DRM planes), present timing (frames
   reach the panel a refresh late)
 - a VBUS wakelock, so USB survives Android's suspend
 - one kernel panic under load (instruction abort on a big core)
-- modem
+- calls: hold and a second call, emergency calls with sound, calls over the
+  older networks
 - video is encoded in software: longer 1080p recordings drop frames on a hot
   phone
 - cameras: full resolution photos, phase detection autofocus (the companion

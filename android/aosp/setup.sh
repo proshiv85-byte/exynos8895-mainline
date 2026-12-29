@@ -21,7 +21,7 @@ done
 # AOSP projects we change (drm_hwcomposer's HWC3 needs nothing: the HWC2
 # swapchain fixes in android/gfx/drm-hwcomposer.patch do not apply to it)
 for pp in android/aosp/patches/*.patch; do
-	proj=$(basename "$pp" .patch | sed 's|_|/|')
+	proj=$(basename "$pp" .patch | sed 's|_|/|g')
 	if git -C "$AOSP/$proj" apply --check "$TOP/$pp" 2>/dev/null; then
 		git -C "$AOSP/$proj" apply "$TOP/$pp" && echo "patched $proj"
 	elif git -C "$AOSP/$proj" apply --check -R "$TOP/$pp" 2>/dev/null; then
@@ -32,7 +32,7 @@ for pp in android/aosp/patches/*.patch; do
 done
 
 mkdir -p "$DEV"
-rsync -a --delete --exclude=/prebuilt --exclude=/camera/prebuilt \
+rsync -a --delete --exclude=/prebuilt --exclude=/camera/prebuilt --exclude=/radio/prebuilt \
 	android/aosp/device/samsung/exynos8895_mainline/ "$DEV/"
 P=$DEV/prebuilt
 rm -rf "$P" && mkdir -p "$P/modules" "$P/mesa/egl" "$P/firmware"
@@ -48,6 +48,20 @@ C=$DEV/camera/prebuilt
 rm -rf "$C" && mkdir -p "$C"
 cp $LC/lib64/*.so $LC/lib64/libcamera/ipa/*.so "$C/"
 cp -r $LC/etc/libcamera/ipa "$C/ipa"
+
+# the modem daemons, and the standard library for AOSP's Python in one zip,
+# compiled by the same version
+R=$DEV/radio/prebuilt
+rm -rf "$R" && mkdir -p "$R"
+cp tools/modem/{shannond.py,imsd.py,imsc,shc} "$R/"
+PYLIB=$(mktemp -d)
+rsync -a --include='*/' --include='*.py' --exclude='*' --exclude=/test --prune-empty-dirs \
+	"$AOSP/external/python/cpython3/Lib/" "$PYLIB/"
+( cd "$PYLIB" && rm -rf test idlelib tkinter turtledemo ensurepip lib2to3 pydoc_data unittest \
+	__phello__* */test */tests
+  "$AOSP/prebuilts/build-tools/linux-x86/bin/py3-cmd" -m compileall -q -b -j 0 --invalidation-mode unchecked-hash .
+  find . -name '*.pyc' -not -path '*/__pycache__/*' | sort | zip -q -0 -X -@ "$R/python.zip" )
+rm -rf "$PYLIB"
 
 # the modules in modules.load, the ISP (init loads it on its own) and
 # everything they depend on

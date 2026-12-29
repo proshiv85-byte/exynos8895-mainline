@@ -80,8 +80,11 @@ PRODUCT_PACKAGES += \
     com.android.hardware.gatekeeper.nonsecure \
     android.hardware.usb-service.example \
     android.hardware.usb.gadget-service.example \
-    android.hardware.lights-service.example \
-    com.android.hardware.vibrator
+    android.hardware.lights-service.example
+
+# ---- vibration motor (vibrator/): AOSP's example service moves nothing
+PRODUCT_PACKAGES += \
+    android.hardware.vibrator-service.exynos8895
 
 # ---- audio: AOSP's default AIDL HAL (stub primary, r_submix, USB) and effects;
 # AOSP 17's audioserver crashes without an IModule/default
@@ -142,6 +145,19 @@ PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.wifi.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.wifi.xml
 PRODUCT_VENDOR_PROPERTIES += \
     wifi.interface=wlan0
+
+# ---- modem (Shannon CP): the daemons of tools/modem on AOSP's Python, with an
+# own radio service in front of them (radio/): SIM, network, data, texts, and
+# calls over VoLTE. The files are put into radio/prebuilt by android/aosp/setup.sh
+PRODUCT_PACKAGES += \
+    android.hardware.radio-service.exynos8895 \
+    ims-audio \
+    libims_amr \
+    py3-launcher
+PRODUCT_COPY_FILES += \
+    $(DEVICE_PATH)/radio/modem.sh:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/radio8895/modem.sh \
+    $(call find-copy-subdir-files,*,$(DEVICE_PATH)/radio/prebuilt,$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/radio8895) \
+    frameworks/native/data/etc/android.hardware.telephony.gsm.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.gsm.xml
 
 # ---- hardware features
 PRODUCT_COPY_FILES += \

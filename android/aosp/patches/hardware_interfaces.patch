@@ -1,0 +1,59 @@
+Exynos 8895 phones: the audio HAL switches the card's output between speaker, earpiece and
+headphones; minradio without the sanitizers of its example (used by radio/).
+
+diff --git a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
+index ac0d302..c79d3ea 100644
+--- a/audio/aidl/default/primary/StreamPrimary.cpp
++++ b/audio/aidl/default/primary/StreamPrimary.cpp
+@@ -24,6 +24,7 @@
+ #include <audio_utils/clock.h>
+ #include <error/Result.h>
+ #include <error/expected_utils.h>
++#include <tinyalsa/mixer.h>
+ 
+ #include "core-impl/StreamPrimary.h"
+ 
+@@ -153,6 +154,26 @@ ndk::ScopedAStatus StreamPrimary::setConnectedDevices(const ConnectedDevices& de
+         std::lock_guard l(mLock);
+         mAlsaDeviceId = useStubDriver ? kStubDeviceId : getCardAndDeviceId(devices);
+     }
++    if (!mIsInput && !devices.empty()) {
++        // Exynos 8895: the kernel moves the card's output between speaker and headphones
++        // with the jack; the earpiece, and the speaker with headphones in, are chosen here
++        const auto& type = devices[0].type;
++        const char* output = nullptr;
++        if (type.type == AudioDeviceType::OUT_SPEAKER_EARPIECE) {
++            output = "Earpiece";
++        } else if (type.type == AudioDeviceType::OUT_SPEAKER) {
++            output = "Speaker";
++        } else if (type.connection == AudioDeviceDescription::CONNECTION_ANALOG) {
++            output = "Headphones";
++        }
++        if (struct mixer* m = output ? mixer_open(0) : nullptr) {
++            struct mixer_ctl* ctl = mixer_get_ctl_by_name(m, "Output");
++            if (ctl == nullptr || mixer_ctl_set_enum_by_string(ctl, output) != 0) {
++                LOG(WARNING) << __func__ << ": cannot switch the output to " << output;
++            }
++            mixer_close(m);
++        }
++    }
+     if (!devices.empty()) {
+         auto streamDataProcessor = getContext().getStreamDataProcessor().lock();
+         if (streamDataProcessor != nullptr) {
+diff --git a/radio/aidl/minradio/libminradio/Android.bp b/radio/aidl/minradio/libminradio/Android.bp
+index 169df5e..9bc42cf 100644
+--- a/radio/aidl/minradio/libminradio/Android.bp
++++ b/radio/aidl/minradio/libminradio/Android.bp
+@@ -46,12 +46,6 @@ cc_defaults {
+         "libbinder_ndk",
+         "libutils",
+     ],
+-    sanitize: {
+-        address: true,
+-        all_undefined: true,
+-        fuzzer: true,
+-        integer_overflow: true,
+-    },
+     strip: {
+         none: true,
+     },

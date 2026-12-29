@@ -1,0 +1,17 @@
+Android 17 counts an SMS app as the default one only when it may do everything the SMS role
+stands for. Messaging never asks for these two: sending fails with "set Messaging as the
+default SMS app".
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index fffcdab..c4e6ae4 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -27,6 +27,8 @@
+     <uses-permission android:name="android.permission.WRITE_SMS"/>
+     <uses-permission android:name="android.permission.RECEIVE_SMS"/>
+     <uses-permission android:name="android.permission.RECEIVE_MMS"/>
++    <uses-permission android:name="android.permission.RECEIVE_WAP_PUSH"/>
++    <uses-permission android:name="android.permission.READ_CELL_BROADCASTS"/>
+     <uses-permission android:name="android.permission.SEND_SMS"/>
+     <!-- Application needs access to MMS network -->
+     <uses-permission android:name="android.permission.INTERNET" />

@@ -1,0 +1,22 @@
+// the vibration motor: force feedback of the PMIC's input device
+cc_binary {
+    name: "android.hardware.vibrator-service.exynos8895",
+    vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["vibrator-exynos8895.rc"],
+    vintf_fragment_modules: ["vibrator-exynos8895.vintf"],
+    srcs: ["vibrator.cpp"],
+    cflags: ["-Wall", "-Werror"],
+    shared_libs: [
+        "android.hardware.vibrator-V4-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "liblog",
+    ],
+}
+
+vintf_fragment {
+    name: "vibrator-exynos8895.vintf",
+    src: "vibrator-exynos8895.xml",
+    vendor: true,
+}

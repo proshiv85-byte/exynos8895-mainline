@@ -4,13 +4,15 @@ Mainline Linux for the **Samsung Galaxy S8, S8+ and Note 8 (Exynos 8895)**.
 One kernel and one boot image for all three: the boot shim picks the device
 tree for the phone it boots on. It is developed and tested on the **S8+
 (SM-G955F, "dream2lte")**. The [AOSP 17 build](android/aosp/README.md) also
-runs on an **S8 (SM-G950F, "dreamlte")**; the **Note 8 (SM-N950F,
-"greatlte")** is **untested** (I only have an S8+), see
-[Other phones](#other-phones-s8-note-8).
+runs on an **S8 (SM-G950F, "dreamlte")** and boots on a **Note 8 (SM-N950F,
+"greatlte")**, where little more than that has been tested so far (I only have
+an S8+), see [Other phones](#other-phones-s8-note-8).
 
 > [!NOTE]
-> **Almost all of the hardware works** (see the table below). Still missing:
-> call audio and deep sleep.
+> **Almost all of the hardware works** (see the table below), phone calls over
+> VoLTE included. Still missing: deep sleep, the sound of calls over the older
+> networks (2G/3G), and emergency calls with sound: **don't rely on it for
+> emergencies**.
 > Nothing here is upstream yet, so keep a working boot image and TWRP at hand
 > when flashing.
 
@@ -49,10 +51,10 @@ As tested on the S8+:
 | Flashlight | works: the rear flash LED on the S2MPB02 camera PMIC (new driver, `leds-s2mpb02`) as `/sys/class/leds/white:flash`: torch 20–240 mA through `brightness`, a 1.25 A flash through the flash LED class (`flash_strobe`, up to 500 ms); a toggle script and a Flashlight launcher are in [`rootfs`](rootfs). The camera doesn't fire it yet. The iris scanner's IR LED, on the same chip, is set up as Samsung does (out of reset it glows with the torch) but not used |
 | Vibration, notification LED | works: the MAX77865 haptic block on SoC PWM1 as a force-feedback input device (`max77865-haptic`, `fftest`), driven at the motor's 160 Hz (the PWM's timers count from OSCCLK, patches 0063/0064), the RGB LED as `red/green/blue:status` LED class devices (`max77865-pmic`, patch by [homecharlygit](https://github.com/homecharlygit) from the [ztOS S8+ port](https://github.com/homecharlygit/ztOS/tree/samsung-dream2lte)) |
 | Suspend | suspend-to-idle (s2idle, `echo mem > /sys/power/state`): devices and the screen are off, the CPUs idle until the power key, the RTC alarm, a call, a text or Wi-Fi traffic (WoWLAN) wakes the phone. No deep sleep yet (the SoC stays powered) |
-| Modem (Shannon CP) | boots, registers on LTE, mobile data works on `rmnet0` (~13 Mbit/s down on my test); AT commands on `/dev/umts_router`. The test tools in [`tools/modem`](tools/modem) boot the CP from the RADIO partition themselves (no Android binaries), see [notes/modem.md](notes/modem.md). ModemManager drives it through an own plugin ([`tools/modemmanager`](tools/modemmanager)): registration, data, calls and texts (tested on an S8 and the S8+). Voice over LTE works through an own IMS client (`tools/modem/imsd.py`), calls both ways with sound, tested on one network with the S8+ ([notes](notes/modem.md#voice-over-lte)); no dialer yet, and no emergency calls. Audio of calls over the older networks works on a WIP kernel branch |
+| Modem (Shannon CP) | boots, registers on LTE, mobile data works on `rmnet0` (~13 Mbit/s down on my test); AT commands on `/dev/umts_router`. The test tools in [`tools/modem`](tools/modem) boot the CP from the RADIO partition themselves (no Android binaries), see [notes/modem.md](notes/modem.md). ModemManager drives it through an own plugin ([`tools/modemmanager`](tools/modemmanager)): registration, data, calls and texts (tested on an S8 and the S8+). Voice over LTE works through an own IMS client (`tools/modem/imsd.py`), calls both ways with sound, tested on one network with the S8+ ([notes](notes/modem.md#voice-over-lte)), from the command line or with Android's dialer in the [AOSP 17 build](android/aosp/README.md); no emergency calls. Audio of calls over the older networks works on a WIP kernel branch |
 | Sensors | accelerometer, gyroscope, magnetometer, barometer, light, proximity work as IIO devices behind the BCM4773 sensor hub (new driver, `bcm4773-sensorhub`); screen rotation, light and proximity through iio-sensor-proxy. Needs Samsung's `lhd` from the VENDOR partition in a small chroot and the hub patch from Samsung's kernel, see [`tools/sensorhub`](tools/sensorhub) and [notes/sensors.md](notes/sensors.md). Flip cover hall sensor as a lid switch |
 | Cameras | front camera (S5K3H1, 8 MP) works: raw capture at 3264x2448 / 1632x1224, 30 fps, through the CSIS MIPI receiver's own DMA (no Samsung ISP); libcamera's software ISP makes it a normal camera (needs the libcamera patches in [`tools/libcamera`](tools/libcamera)), see [notes/camera.md](notes/camera.md). Contrast autofocus (libcamera patch). Rear camera (S5K2L2, 12 MP, behind the 73C3 companion chip) works at 2016x1512, 30 fps, through CSIS0, with autofocus and OIS, and at 4032x3024 |
-| Android | AOSP 17 built from source boots to a usable phone: display, touch, Wi-Fi, Bluetooth audio, loudspeaker, sensors, charging; see [android/aosp](android/aosp/README.md). Experimental |
+| Android | AOSP 17 built from source boots to a usable phone: display, touch, Wi-Fi, Bluetooth audio, loudspeaker, sensors, cameras, charging, mobile data, texts and calls over VoLTE; see [android/aosp](android/aosp/README.md). Experimental |
 
 ## What's in the patches
 
@@ -235,8 +237,9 @@ peripherals of the S8+, so the boot image and the kernel are the same; only
 the device tree differs (`exynos8895-dreamlte.dts`, `exynos8895-greatlte.dts`,
 written from the vendor device trees). On an S8 the
 [AOSP 17 build](android/aosp/README.md) has been tested: touch, cameras,
-Wi-Fi, Bluetooth and auto-rotate work. **The Note 8 has not been tried on a
-real phone.** What differs:
+Wi-Fi, Bluetooth and auto-rotate work. On a Note 8 the same build boots and the
+front camera works; the rest has not been reported yet. Its memory and internal
+bus stay at one speed, because the phone hung when they changed. What differs:
 
 - S8: smaller panel and battery (3000 mAh), its own magnetometer calibration
   and accelerometer mounting. The touchscreen is a Samsung S6SY761 on some
