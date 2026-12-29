@@ -1,7 +1,7 @@
 From 4d714383892468243b6788b8db55fe64442d0fb1 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Thu, 24 Dec 2026 14:37:22 +0000
-Subject: [PATCH 160/163] interconnect: exynos: let the consumers vote before
+Subject: [PATCH 160/169] interconnect: exynos: let the consumers vote before
  releasing the bus
 
 The provider's device has no firmware node, so sync_state comes right

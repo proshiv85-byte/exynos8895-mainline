@@ -1,7 +1,7 @@
 From 1ac6e948a1f52545a5f0b687cd02fe98cfaba007 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Sun, 20 Dec 2026 19:33:33 +0000
-Subject: [PATCH 161/163] interconnect: exynos: queue the PM QoS update only
+Subject: [PATCH 161/169] interconnect: exynos: queue the PM QoS update only
  when the level changes
 
 Every bandwidth request of every consumer calls .set(), on the Exynos8895

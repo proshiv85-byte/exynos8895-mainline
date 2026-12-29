@@ -1,7 +1,7 @@
 From 250856a064bd08d54056b6c26a1c52bb4d0cdf68 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Thu, 24 Dec 2026 13:06:13 +0000
-Subject: [PATCH 155/163] Input: s6sy761 - survive a failed resume and a shared
+Subject: [PATCH 155/169] Input: s6sy761 - survive a failed resume and a shared
  interrupt
 
 When a resume failed, the interrupt stayed disabled and the next suspend

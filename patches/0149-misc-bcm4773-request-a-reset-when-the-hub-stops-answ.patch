@@ -1,7 +1,7 @@
 From f07156d503c0c6417ae0a0eebd7f73b865d035ca Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Wed, 16 Dec 2026 21:02:20 +0000
-Subject: [PATCH 149/163] misc: bcm4773: request a reset when the hub stops
+Subject: [PATCH 149/169] misc: bcm4773: request a reset when the hub stops
  answering
 
 After about four hours and 140 suspend-to-idle cycles the sensor hub of a

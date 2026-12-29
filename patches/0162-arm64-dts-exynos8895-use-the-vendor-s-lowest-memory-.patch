@@ -1,7 +1,7 @@
 From ae15c8e383a50c5484af8fb695debc2951a03b12 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Sun, 27 Dec 2026 21:57:00 +0000
-Subject: [PATCH 162/163] arm64: dts: exynos8895: use the vendor's lowest
+Subject: [PATCH 162/169] arm64: dts: exynos8895: use the vendor's lowest
  memory level
 
 The table of memory levels came from the vendor's list, which starts at

@@ -1,0 +1,34 @@
+From 1d5b08d11fbc08d104cf5a7ff8fe43d2d64c159f Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 13:28:51 +0000
+Subject: [PATCH 169/169] misc: samsung-shannon: mark long file system messages
+ as multi-frame
+
+A message longer than one transmit buffer is cut into several frames.
+Samsung's driver marks them as parts of one message on every channel with
+a size limit (sipc5_build_config()); this one did so for the command
+channels only. On the modem's file system channel (RFS) the parts of a
+message over 2044 bytes went out as separate messages.
+
+Whether user space ever sends such a long message there isn't known.
+In use on a Galaxy S8; a message that long was not seen there.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/misc/samsung-shannon.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/misc/samsung-shannon.c b/drivers/misc/samsung-shannon.c
+index d2b3eadee..4a7829dcd 100644
+--- a/drivers/misc/samsung-shannon.c
++++ b/drivers/misc/samsung-shannon.c
+@@ -1843,7 +1843,8 @@ static int iod_tx(struct shn_iod *iod, const u8 *data, size_t count)
+ 	    shn->state != STATE_BOOTING)
+ 		return -EPERM;
+ 
+-	multi = sipc5_fmt_ch(iod->desc->ch) && count + SIPC5_MIN_HDR > max;
++	multi = (sipc5_fmt_ch(iod->desc->ch) || sipc5_rfs_ch(iod->desc->ch)) &&
++		count + SIPC5_MIN_HDR > max;
+ 	hlen = multi ? SIPC5_HDR_CTL : SIPC5_MIN_HDR;
+ 	if (multi)
+ 		iod->info_id = (iod->info_id + 1) & 0x7f;

@@ -10,34 +10,59 @@
  * direction and mode. The call list comes from the Samsung IPC call status
  * messages instead, through shannond.
  *
+ * Received texts also come over IPC, not through the SIM's storage or
+ * +CMTI. shannond keeps them and confirms them to the network. It also sends
+ * texts: +CMGS gets no answer, and the AT port is dead after it.
+ *
  * Mobile data runs over the Samsung IPC channel (contexts activated with
  * +CGACT are not routed to the rmnet interfaces), see mm-bearer-shannon.c.
  */
 
 #include <config.h>
 
+#include <stdio.h>
+#include <gio/gio.h>
+#include <gio/gunixsocketaddress.h>
+
 #include "ModemManager.h"
+#include "mm-base-modem-at.h"
 #include "mm-log-object.h"
 #include "mm-port-serial-at.h"
 #include "mm-iface-modem.h"
+#include "mm-iface-modem-messaging.h"
 #include "mm-iface-modem-voice.h"
 #include "mm-base-call.h"
 #include "mm-bearer-shannon.h"
 #include "mm-shannond.h"
+#include "mm-sms-list.h"
+#include "mm-sms-part-3gpp.h"
+#include "mm-sms-shannon.h"
 #include "mm-modem-helpers.h"
+#include "mm-iface-modem-3gpp.h"
+#include "mm-iface-modem-3gpp-ussd.h"
 #include "mm-broadband-modem-shannon.h"
 
 static void iface_modem_init (MMIfaceModemInterface *iface);
 static void iface_modem_voice_init (MMIfaceModemVoiceInterface *iface);
+static void iface_modem_messaging_init (MMIfaceModemMessagingInterface *iface);
+static void iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface);
+static void iface_modem_3gpp_ussd_init (MMIfaceModem3gppUssdInterface *iface);
 
 G_DEFINE_TYPE_EXTENDED (MMBroadbandModemShannon, mm_broadband_modem_shannon, MM_TYPE_BROADBAND_MODEM, 0,
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init)
-                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, iface_modem_voice_init))
+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, iface_modem_voice_init)
+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_MESSAGING, iface_modem_messaging_init)
+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP, iface_modem_3gpp_init)
+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP_USSD, iface_modem_3gpp_ussd_init))
 
-static MMIfaceModemInterface *iface_modem_parent;
+static MMIfaceModemInterface          *iface_modem_parent;
+static MMIfaceModemMessagingInterface *iface_modem_messaging_parent;
+static MMIfaceModem3gppInterface      *iface_modem_3gpp_parent;
 
 /*****************************************************************************/
 /* Ports: drop the CP's extra lines */
+
+#define CONNECT_LINE "\\r\\nCONNECT\\r\\n"
 
 static void
 setup_ports (MMBroadbandModem *self)
@@ -53,7 +78,7 @@ setup_ports (MMBroadbandModem *self)
     clir = g_regex_new ("\\r\\nCLIR:\\s*\\d+\\r\\n",
                         G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     /* a call connected */
-    connect = g_regex_new ("\\r\\nCONNECT\\r\\n",
+    connect = g_regex_new (CONNECT_LINE,
                            G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     ports[0] = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
     ports[1] = mm_base_modem_peek_port_secondary (MM_BASE_MODEM (self));
@@ -64,6 +89,201 @@ setup_ports (MMBroadbandModem *self)
                                                        NULL, NULL, NULL);
         mm_port_serial_at_add_unsolicited_msg_handler (ports[i], connect,
                                                        NULL, NULL, NULL);
+    }
+}
+
+/*****************************************************************************/
+/* Location on LTE: +CEREG gives 0001 as the tracking area, whatever the area
+ * is. shannond has the right one, with its cell, from the CP's registration
+ * notice. Both come at a cell change, in any order: only a matching pair is
+ * reported, and until it is there the last one stays. */
+
+#define CELL_TAG   "shannon-lte-cell"
+#define CELL_TRIES 15   /* 5 in the first 2 s, then every 5 s */
+
+static void   shannond_request_async  (gpointer             self,
+                                       gchar               *command,
+                                       guint                timeout_secs,
+                                       GAsyncReadyCallback  callback,
+                                       gpointer             user_data);
+static gchar *shannond_request_finish (GAsyncResult  *res,
+                                       GError       **error);
+
+typedef struct {
+    MMBroadbandModemShannon *self;
+    guint                    cell;  /* from +CEREG; 0: take shannond's */
+    guint                    tries;
+} CellRequest;
+
+static void cell_request_run (CellRequest *request);
+
+static void
+cell_request_free (CellRequest *request)
+{
+    g_object_unref (request->self);
+    g_slice_free (CellRequest, request);
+}
+
+static gboolean
+cell_request_again (CellRequest *request)
+{
+    cell_request_run (request);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+cell_request_ready (GObject      *self,
+                    GAsyncResult *res,
+                    CellRequest  *request)
+{
+    g_autofree gchar *reply = NULL;
+    guint             area = 0;
+    guint             cell = 0;
+
+    reply = shannond_request_finish (res, NULL);
+
+    /* another cell since */
+    if (request->cell &&
+        request->cell != GPOINTER_TO_UINT (g_object_get_data (self, CELL_TAG))) {
+        cell_request_free (request);
+        return;
+    }
+
+    if (reply && sscanf (reply, "lte %x %x", &area, &cell) == 2 &&
+        (!request->cell || cell == request->cell)) {
+        mm_iface_modem_3gpp_update_location (MM_IFACE_MODEM_3GPP (self), 0, area, cell);
+        cell_request_free (request);
+        return;
+    }
+
+    if (request->cell && --request->tries) {
+        g_timeout_add (request->tries > CELL_TRIES - 5 ? 500 : 5000,
+                       (GSourceFunc) cell_request_again, request);
+        return;
+    }
+    cell_request_free (request);
+}
+
+static void
+cell_request_run (CellRequest *request)
+{
+    shannond_request_async (request->self, g_strdup ("cell"), 5,
+                            (GAsyncReadyCallback) cell_request_ready, request);
+}
+
+static void
+cell_request_start (MMBroadbandModemShannon *self,
+                    guint                    cell)
+{
+    CellRequest *request;
+
+    request = g_slice_new0 (CellRequest);
+    request->self = g_object_ref (self);
+    request->cell = cell;
+    request->tries = CELL_TRIES;
+    cell_request_run (request);
+}
+
+/* As the generic handler, but with the location from shannond */
+static void
+lte_registration_changed (MMPortSerialAt          *port,
+                          GMatchInfo              *info,
+                          MMBroadbandModemShannon *self)
+{
+    guint   state = 0;
+    guint64 cell = 0;
+
+    if (!mm_get_uint_from_match_info (info, 1, &state) ||
+        !mm_get_u64_from_hex_match_info (info, 2, &cell))
+        return;
+
+    mm_iface_modem_3gpp_update_eps_registration_state (MM_IFACE_MODEM_3GPP (self),
+                                                       (MMModem3gppRegistrationState) state, FALSE);
+    mm_iface_modem_3gpp_update_access_technologies (MM_IFACE_MODEM_3GPP (self),
+                                                    MM_MODEM_ACCESS_TECHNOLOGY_LTE);
+    g_object_set_data (G_OBJECT (self), CELL_TAG, GUINT_TO_POINTER ((guint) cell));
+    if (cell)
+        cell_request_start (self, (guint) cell);
+}
+
+/* +CREG and +CGREG on LTE carry an area and a cell of the 2G/3G side: take the
+ * state, as the generic handler does, but not the location */
+static void
+other_registration_changed (MMPortSerialAt          *port,
+                            GMatchInfo              *info,
+                            MMBroadbandModemShannon *self)
+{
+    g_autofree gchar *name = NULL;
+    guint             state = 0;
+
+    name = g_match_info_fetch (info, 1);
+    if (!name || !mm_get_uint_from_match_info (info, 2, &state))
+        return;
+
+    if (g_str_equal (name, "CGREG"))
+        mm_iface_modem_3gpp_update_ps_registration_state (MM_IFACE_MODEM_3GPP (self),
+                                                          (MMModem3gppRegistrationState) state, FALSE);
+    else
+        mm_iface_modem_3gpp_update_cs_registration_state (MM_IFACE_MODEM_3GPP (self),
+                                                          (MMModem3gppRegistrationState) state, FALSE);
+    mm_iface_modem_3gpp_update_access_technologies (MM_IFACE_MODEM_3GPP (self),
+                                                    MM_MODEM_ACCESS_TECHNOLOGY_LTE);
+}
+
+static gboolean
+run_registration_checks_finish (MMIfaceModem3gpp  *self,
+                                GAsyncResult      *res,
+                                GError           **error)
+{
+    if (!iface_modem_3gpp_parent->run_registration_checks_finish (self, res, error))
+        return FALSE;
+    /* the replies had 0001 too */
+    cell_request_start (MM_BROADBAND_MODEM_SHANNON (self), 0);
+    return TRUE;
+}
+
+/*****************************************************************************/
+/* Registration: drop the empty 2G/3G reports on LTE */
+
+static void
+setup_unsolicited_registration_events (MMIfaceModem3gpp    *self,
+                                       GAsyncReadyCallback  callback,
+                                       gpointer             user_data)
+{
+    g_autoptr(GRegex)  no_cs = NULL;
+    g_autoptr(GRegex)  lte = NULL;
+    g_autoptr(GRegex)  other = NULL;
+    MMPortSerialAt    *ports[2];
+    guint              i;
+
+    iface_modem_3gpp_parent->setup_unsolicited_registration_events (self, callback, user_data);
+
+    /* On LTE the CP reports the 2G/3G side at every cell change, as idle or
+     * searching but with LTE (7) as the access technology and no cell:
+     * "+CGREG: 2,0000,0000,7,0000". Taken for the LTE registration, it
+     * leaves the modem "searching". +CEREG has the real state. */
+    no_cs = g_regex_new ("\\r\\n\\+CG?REG:\\s*[02],\"?0000\"?,\"?0000\"?,7(?:,\"?[0-9A-F]+\"?)?\\r\\n",
+                         G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    /* "+CEREG: [<n>,]<stat>,<tac>,<ci>,7" */
+    lte = g_regex_new ("\\r\\n\\+CEREG:\\s*(?:[0-9],)?([0-9]),\"?[0-9A-F]{4}\"?,\"?([0-9A-F]{1,8})\"?,7\\r\\n",
+                       G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    /* "+CREG: [<n>,]<stat>,<lac>,<ci>,7", "+CGREG: ...,7[,<rac>]" */
+    other = g_regex_new ("\\r\\n\\+(CG?REG):\\s*(?:[0-9],)?([0-9]),\"?[0-9A-F]{4}\"?,\"?[0-9A-F]{4,8}\"?,7(?:,\"?[0-9A-F]+\"?)?\\r\\n",
+                         G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    /* The last handler added sees a message first: after the parent's, which
+     * are set by now */
+    ports[0] = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
+    ports[1] = mm_base_modem_peek_port_secondary (MM_BASE_MODEM (self));
+    for (i = 0; i < G_N_ELEMENTS (ports); i++) {
+        if (!ports[i])
+            continue;
+        mm_port_serial_at_add_unsolicited_msg_handler (ports[i], other,
+                                                       (MMPortSerialAtUnsolicitedMsgFn) other_registration_changed,
+                                                       self, NULL);
+        mm_port_serial_at_add_unsolicited_msg_handler (ports[i], lte,
+                                                       (MMPortSerialAtUnsolicitedMsgFn) lte_registration_changed,
+                                                       self, NULL);
+        mm_port_serial_at_add_unsolicited_msg_handler (ports[i], no_cs, NULL, NULL, NULL);
     }
 }
 
@@ -174,6 +394,391 @@ create_bearer (MMIfaceModem        *self,
 }
 
 /*****************************************************************************/
+/* One request to shannond, in a thread: its reply, or an error */
+
+typedef struct {
+    gchar *command;
+    guint  timeout_secs;
+} ShannondRequest;
+
+static void
+shannond_request_free (ShannondRequest *request)
+{
+    g_free (request->command);
+    g_slice_free (ShannondRequest, request);
+}
+
+static void
+shannond_request_thread (GTask        *task,
+                         gpointer      source_object,
+                         gpointer      task_data,
+                         GCancellable *cancellable)
+{
+    ShannondRequest *request = task_data;
+    GError          *error = NULL;
+    gchar           *reply;
+
+    reply = mm_shannond_request_full (request->command, request->timeout_secs, &error);
+    if (!reply) {
+        g_task_return_error (task, error);
+        return;
+    }
+    if (g_str_has_prefix (reply, "error ") || g_str_has_prefix (reply, "failed: ") ||
+        g_str_has_prefix (reply, "bad arguments") || g_str_equal (reply, "unknown command")) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                 "shannond: %s", reply);
+        g_free (reply);
+        return;
+    }
+    g_task_return_pointer (task, reply, g_free);
+}
+
+static void
+shannond_request_async (gpointer             self,
+                        gchar               *command, /* taken */
+                        guint                timeout_secs,
+                        GAsyncReadyCallback  callback,
+                        gpointer             user_data)
+{
+    ShannondRequest *request;
+    GTask           *task;
+
+    request = g_slice_new (ShannondRequest);
+    request->command = command;
+    request->timeout_secs = timeout_secs;
+
+    task = g_task_new (self, NULL, callback, user_data);
+    g_task_set_task_data (task, request, (GDestroyNotify) shannond_request_free);
+    g_task_run_in_thread (task, shannond_request_thread);
+    g_object_unref (task);
+}
+
+static gchar *
+shannond_request_finish (GAsyncResult  *res,
+                         GError       **error)
+{
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
+/*****************************************************************************/
+/* Power state: the CP's phone state (over IPC). +CFUN alone starts only a part
+ * of the CP, which then stays in low power for the rest of it. */
+
+static MMModemPowerState
+load_power_state_finish (MMIfaceModem  *self,
+                         GAsyncResult  *res,
+                         GError       **error)
+{
+    g_autofree gchar *reply = NULL;
+
+    reply = shannond_request_finish (res, error);
+    if (!g_strcmp0 (reply, "on"))
+        return MM_MODEM_POWER_STATE_ON;
+    if (!g_strcmp0 (reply, "low"))
+        return MM_MODEM_POWER_STATE_LOW;
+    if (reply)
+        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                     "radio state not known yet");
+    return MM_MODEM_POWER_STATE_UNKNOWN;
+}
+
+static void
+load_power_state (MMIfaceModem        *self,
+                  GAsyncReadyCallback  callback,
+                  gpointer             user_data)
+{
+    shannond_request_async (self, g_strdup ("radio"), 10, callback, user_data);
+}
+
+static gboolean
+modem_power_down_finish (MMIfaceModem  *self,
+                         GAsyncResult  *res,
+                         GError       **error)
+{
+    g_autofree gchar *reply = NULL;
+
+    reply = shannond_request_finish (res, error);
+    return !!reply;
+}
+
+static void
+modem_power_down (MMIfaceModem        *self,
+                  GAsyncReadyCallback  callback,
+                  gpointer             user_data)
+{
+    /* it leaves the network first, about 5 s */
+    shannond_request_async (self, g_strdup ("radio off"), 25, callback, user_data);
+}
+
+static gboolean
+modem_power_up_finish (MMIfaceModem  *self,
+                       GAsyncResult  *res,
+                       GError       **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+parent_power_up_ready (MMIfaceModem *self,
+                       GAsyncResult *res,
+                       GTask        *task)
+{
+    GError *error = NULL;
+
+    if (!iface_modem_parent->modem_power_up_finish (self, res, &error))
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+radio_on_ready (MMIfaceModem *self,
+                GAsyncResult *res,
+                GTask        *task)
+{
+    g_autofree gchar *reply = NULL;
+    GError           *error = NULL;
+
+    reply = shannond_request_finish (res, &error);
+    if (!reply) {
+        g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+    /* +CFUN=1 sticks only in the normal phone state */
+    iface_modem_parent->modem_power_up (self,
+                                        (GAsyncReadyCallback) parent_power_up_ready,
+                                        task);
+}
+
+static void
+modem_power_up (MMIfaceModem        *self,
+                GAsyncReadyCallback  callback,
+                gpointer             user_data)
+{
+    shannond_request_async (self, g_strdup ("radio on"), 25,
+                            (GAsyncReadyCallback) radio_on_ready,
+                            g_task_new (self, NULL, callback, user_data));
+}
+
+/*****************************************************************************/
+/* Signal quality: from the CP's notifications, +CSQ only knows 2G */
+
+static guint
+load_signal_quality_finish (MMIfaceModem  *self,
+                            GAsyncResult  *res,
+                            GError       **error)
+{
+    g_autofree gchar *reply = NULL;
+    guint             quality;
+
+    reply = shannond_request_finish (res, error);
+    if (!reply)
+        return 0;
+    if (!mm_get_uint_from_str (reply, &quality)) {
+        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                     "signal quality not known");
+        return 0;
+    }
+    return MIN (quality, 100);
+}
+
+static void
+load_signal_quality (MMIfaceModem        *self,
+                     GAsyncReadyCallback  callback,
+                     gpointer             user_data)
+{
+    shannond_request_async (self, g_strdup ("signal"), 10, callback, user_data);
+}
+
+/*****************************************************************************/
+/* USSD: over IPC, the CP doesn't answer +CUSD */
+
+static gboolean
+ussd_true_finish (MMIfaceModem3gppUssd  *self,
+                  GAsyncResult          *res,
+                  GError               **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+ussd_true (MMIfaceModem3gppUssd *self,
+           GAsyncReadyCallback   callback,
+           gpointer              user_data)
+{
+    GTask *task;
+
+    task = g_task_new (self, NULL, callback, user_data);
+    g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static gchar *
+ussd_send_finish (MMIfaceModem3gppUssd  *self,
+                  GAsyncResult          *res,
+                  GError               **error)
+{
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
+static void
+ussd_send_ready (MMIfaceModem3gppUssd *self,
+                 GAsyncResult         *res,
+                 GTask                *task)
+{
+    MMModem3gppUssdSessionState  state = MM_MODEM_3GPP_USSD_SESSION_STATE_IDLE;
+    g_autofree gchar            *reply = NULL;
+    g_autoptr(GByteArray)        bytes = NULL;
+    GError                      *error = NULL;
+    const gchar                 *hex;
+
+    /* "<m> <text in hex UTF-8>", or "-" for no text */
+    reply = shannond_request_finish (res, &error);
+    if (reply) {
+        hex = strchr (reply, ' ');
+        hex = hex ? hex + 1 : "-";
+        bytes = g_byte_array_new ();
+        if (!g_str_equal (hex, "-")) {
+            guint8 *data;
+            gsize   len = 0;
+
+            data = mm_utils_hexstr2bin (hex, -1, &len, &error);
+            if (data)
+                g_byte_array_append (bytes, data, len);
+            g_free (data);
+        }
+    }
+    if (!error) {
+        switch (g_ascii_strtoull (reply, NULL, 10)) {
+        case 0:
+        case 2:
+            break;
+        case 1:
+            state = MM_MODEM_3GPP_USSD_SESSION_STATE_USER_RESPONSE;
+            break;
+        case 4:
+            error = g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                 "operation not supported by the network");
+            break;
+        default:
+            error = g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                 "USSD session ended (%c)", reply[0]);
+            break;
+        }
+    }
+
+    mm_iface_modem_3gpp_ussd_update_state (self, state);
+    if (error)
+        g_task_return_error (task, error);
+    else
+        g_task_return_pointer (task, g_strndup ((const gchar *) bytes->data, bytes->len), g_free);
+    g_object_unref (task);
+}
+
+static void
+ussd_send (MMIfaceModem3gppUssd *self,
+           const gchar          *command,
+           GAsyncReadyCallback   callback,
+           gpointer              user_data)
+{
+    gboolean  answer;
+    GTask    *task;
+
+    task = g_task_new (self, NULL, callback, user_data);
+    if (strpbrk (command, "\r\n")) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_INVALID_ARGS,
+                                 "line break in a USSD command");
+        g_object_unref (task);
+        return;
+    }
+    answer = (mm_iface_modem_3gpp_ussd_get_state (self) ==
+              MM_MODEM_3GPP_USSD_SESSION_STATE_USER_RESPONSE);
+    mm_iface_modem_3gpp_ussd_update_state (self, MM_MODEM_3GPP_USSD_SESSION_STATE_ACTIVE);
+    /* shannond gives the network 60 s */
+    shannond_request_async (self,
+                            g_strdup_printf ("ussd %s %s", answer ? "reply" : "new", command),
+                            70, (GAsyncReadyCallback) ussd_send_ready, task);
+}
+
+static gboolean
+ussd_cancel_finish (MMIfaceModem3gppUssd  *self,
+                    GAsyncResult          *res,
+                    GError               **error)
+{
+    g_autofree gchar *reply = NULL;
+
+    reply = shannond_request_finish (res, error);
+    mm_iface_modem_3gpp_ussd_update_state (self, MM_MODEM_3GPP_USSD_SESSION_STATE_IDLE);
+    return !!reply;
+}
+
+static void
+ussd_cancel (MMIfaceModem3gppUssd *self,
+             GAsyncReadyCallback   callback,
+             gpointer              user_data)
+{
+    shannond_request_async (self, g_strdup ("ussd cancel"), 10, callback, user_data);
+}
+
+/*****************************************************************************/
+/* Operator name: the CP sends it, but answers +COPS with the code on LTE */
+
+static gchar *
+load_operator_name_finish (MMIfaceModem3gpp  *self,
+                           GAsyncResult      *res,
+                           GError           **error)
+{
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
+static void
+parent_operator_name_ready (MMIfaceModem3gpp *self,
+                            GAsyncResult     *res,
+                            GTask            *task)
+{
+    GError *error = NULL;
+    gchar  *name;
+
+    name = iface_modem_3gpp_parent->load_operator_name_finish (self, res, &error);
+    if (name)
+        g_task_return_pointer (task, name, g_free);
+    else
+        g_task_return_error (task, error);
+    g_object_unref (task);
+}
+
+static void
+operator_ready (MMIfaceModem3gpp *self,
+                GAsyncResult     *res,
+                GTask            *task)
+{
+    g_autofree gchar *reply = NULL;
+
+    /* without a name, or with an older shannond: +COPS */
+    reply = shannond_request_finish (res, NULL);
+    if (reply && *reply && !g_str_equal (reply, "none")) {
+        g_task_return_pointer (task, g_steal_pointer (&reply), g_free);
+        g_object_unref (task);
+        return;
+    }
+    iface_modem_3gpp_parent->load_operator_name (self,
+                                                 (GAsyncReadyCallback) parent_operator_name_ready,
+                                                 task);
+}
+
+static void
+load_operator_name (MMIfaceModem3gpp    *self,
+                    GAsyncReadyCallback  callback,
+                    gpointer             user_data)
+{
+    shannond_request_async (self, g_strdup ("operator"), 10,
+                            (GAsyncReadyCallback) operator_ready,
+                            g_task_new (self, NULL, callback, user_data));
+}
+
+/*****************************************************************************/
 /* Voice: supported, with +CLCC call state updates */
 
 static gboolean
@@ -196,7 +801,7 @@ voice_check_support (MMIfaceModemVoice   *self,
     g_object_unref (task);
 }
 
-/* shannond "calls": one "<id> <in|out> <state>" line per call */
+/* shannond "calls": one "<id> <in|out> <state> [<number>]" line per call */
 static void
 load_call_list_thread (GTask        *task,
                        gpointer      source,
@@ -210,7 +815,9 @@ load_call_list_thread (GTask        *task,
         { "dialing",   MM_CALL_STATE_DIALING },
         { "alerting",  MM_CALL_STATE_RINGING_OUT },
         { "incoming",  MM_CALL_STATE_RINGING_IN },
+        { "waiting",   MM_CALL_STATE_WAITING },
         { "connected", MM_CALL_STATE_ACTIVE },
+        { "held",      MM_CALL_STATE_HELD },
     };
     g_autofree gchar *reply = NULL;
     g_auto(GStrv)     lines = NULL;
@@ -243,6 +850,8 @@ load_call_list_thread (GTask        *task,
         info->direction = g_strcmp0 (words[1], "in") ?
                           MM_CALL_DIRECTION_OUTGOING : MM_CALL_DIRECTION_INCOMING;
         info->state = states[j].state;
+        if (words[3])
+            info->number = g_strdup (words[3]);
         list = g_list_append (list, info);
     }
     g_task_return_pointer (task, list, (GDestroyNotify) mm_3gpp_call_info_list_free);
@@ -278,17 +887,437 @@ voice_load_call_list (MMIfaceModemVoice   *self,
     g_object_unref (task);
 }
 
+static void
+call_list_ready (MMBroadbandModemShannon *self,
+                 GAsyncResult            *res,
+                 gpointer                 user_data)
+{
+    g_autoptr(GError)  error = NULL;
+    GList             *list = NULL;
+
+    if (!voice_load_call_list_finish (MM_IFACE_MODEM_VOICE (self), res, &list, &error)) {
+        mm_obj_warn (self, "couldn't load the calls: %s", error->message);
+        return;
+    }
+    mm_iface_modem_voice_report_all_calls (MM_IFACE_MODEM_VOICE (self), list);
+    mm_3gpp_call_info_list_free (list);
+}
+
+/* ATA is answered with CONNECT when the call is connected, not with OK, and
+ * setup_ports() drops that line: let it through while ATA waits. */
+#define ANSWER_TIMEOUT 15
+
+typedef MMBaseCall      MMCallShannon;
+typedef MMBaseCallClass MMCallShannonClass;
+
+GType mm_call_shannon_get_type (void);
+G_DEFINE_TYPE (MMCallShannon, mm_call_shannon, MM_TYPE_BASE_CALL)
+
+static void
+drop_connect_lines (MMBaseModem *modem,
+                    gboolean     drop)
+{
+    g_autoptr(GRegex)  connect = NULL;
+    MMPortSerialAt    *ports[2];
+    guint              i;
+
+    connect = g_regex_new (CONNECT_LINE, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    ports[0] = mm_base_modem_peek_port_primary (modem);
+    ports[1] = mm_base_modem_peek_port_secondary (modem);
+    for (i = 0; i < G_N_ELEMENTS (ports); i++) {
+        if (ports[i])
+            mm_port_serial_at_enable_unsolicited_msg_handler (ports[i], connect, drop);
+    }
+}
+
+static gboolean
+call_accept_finish (MMBaseCall    *self,
+                    GAsyncResult  *res,
+                    GError       **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+call_accept_ready (MMBaseModem  *modem,
+                   GAsyncResult *res,
+                   GTask        *task)
+{
+    GError *error = NULL;
+
+    drop_connect_lines (modem, TRUE);
+    if (!mm_base_modem_at_command_finish (modem, res, &error))
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+call_accept (MMBaseCall          *self,
+             GAsyncReadyCallback  callback,
+             gpointer             user_data)
+{
+    g_autoptr(MMBaseModem) modem = NULL;
+
+    g_object_get (self, MM_BASE_CALL_MODEM, &modem, NULL);
+    drop_connect_lines (modem, FALSE);
+    mm_base_modem_at_command (modem, "ATA", ANSWER_TIMEOUT, FALSE,
+                              (GAsyncReadyCallback) call_accept_ready,
+                              g_task_new (self, NULL, callback, user_data));
+}
+
+/* The CP answers a hang-up at once, but a call that is still being set up goes on
+ * until the phone has moved from LTE to GSM: up to 6 s seen. Until then a new
+ * call is refused. The base class marks the call as ended when this returns, so
+ * return when shannond no longer has it. */
+#define HANGUP_POLL_MS  200
+#define HANGUP_WAIT_SECS 15
+
+static gboolean hangup_poll (GTask *task);
+
+static gboolean
+call_hangup_finish (MMBaseCall    *self,
+                    GAsyncResult  *res,
+                    GError       **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+hangup_list_ready (MMIfaceModemVoice *modem,
+                   GAsyncResult      *res,
+                   GTask             *task)
+{
+    MMBaseCall        *self = g_task_get_source_object (task);
+    gint64             deadline = *(gint64 *) g_task_get_task_data (task);
+    g_autoptr(GError)  error = NULL;
+    GList             *list = NULL, *l;
+    guint              index;
+
+    if (!voice_load_call_list_finish (modem, res, &list, &error)) {
+        mm_obj_warn (self, "couldn't check that the call has ended: %s", error->message);
+        g_task_return_boolean (task, TRUE);
+        g_object_unref (task);
+        return;
+    }
+    index = mm_base_call_get_index (self);
+    for (l = list; l; l = g_list_next (l))
+        if (!index || ((MMCallInfo *) l->data)->index == index)
+            break;
+    mm_3gpp_call_info_list_free (list);
+
+    if (l && g_get_monotonic_time () < deadline) {
+        g_timeout_add (HANGUP_POLL_MS, G_SOURCE_FUNC (hangup_poll), task);
+        return;
+    }
+    if (l)
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                 "The modem hasn't ended the call");
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static gboolean
+hangup_poll (GTask *task)
+{
+    g_autoptr(MMBaseModem) modem = NULL;
+
+    g_object_get (g_task_get_source_object (task), MM_BASE_CALL_MODEM, &modem, NULL);
+    if (!modem) {
+        g_task_return_boolean (task, TRUE);
+        g_object_unref (task);
+        return G_SOURCE_REMOVE;
+    }
+    voice_load_call_list (MM_IFACE_MODEM_VOICE (modem),
+                          (GAsyncReadyCallback) hangup_list_ready, task);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+parent_hangup_ready (MMBaseCall   *self,
+                     GAsyncResult *res,
+                     GTask        *task)
+{
+    g_autoptr(GError) error = NULL;
+
+    /* Refused or no answer: the call may go on, so look in this case too */
+    if (!MM_BASE_CALL_CLASS (mm_call_shannon_parent_class)->hangup_finish (self, res, &error))
+        mm_obj_warn (self, "the modem didn't accept the hang-up: %s", error->message);
+    hangup_poll (task);
+}
+
+static void
+call_hangup (MMBaseCall          *self,
+             GAsyncReadyCallback  callback,
+             gpointer             user_data)
+{
+    GTask  *task;
+    gint64 *deadline;
+
+    task = g_task_new (self, NULL, callback, user_data);
+    deadline = g_new (gint64, 1);
+    *deadline = g_get_monotonic_time () + HANGUP_WAIT_SECS * G_USEC_PER_SEC;
+    g_task_set_task_data (task, deadline, g_free);
+    MM_BASE_CALL_CLASS (mm_call_shannon_parent_class)->hangup (
+        self, (GAsyncReadyCallback) parent_hangup_ready, task);
+}
+
+static void
+mm_call_shannon_init (MMCallShannon *self)
+{
+}
+
+static void
+mm_call_shannon_class_init (MMCallShannonClass *klass)
+{
+    klass->accept = call_accept;
+    klass->accept_finish = call_accept_finish;
+    klass->hangup = call_hangup;
+    klass->hangup_finish = call_hangup_finish;
+}
+
 static MMBaseCall *
 voice_create_call (MMIfaceModemVoice *self,
                    MMCallDirection    direction,
                    const gchar       *number)
 {
-    return mm_base_call_new (MM_BASE_MODEM (self),
-                             direction,
-                             number,
-                             TRUE,  /* skip incoming timeout */
-                             TRUE,  /* dialing->ringing supported */
-                             TRUE); /* ringing->active supported */
+    return MM_BASE_CALL (g_object_new (mm_call_shannon_get_type (),
+                                       MM_BASE_CALL_MODEM, self,
+                                       "direction",        direction,
+                                       "number",           number,
+                                       MM_BASE_CALL_SKIP_INCOMING_TIMEOUT,       TRUE,
+                                       MM_BASE_CALL_SUPPORTS_DIALING_TO_RINGING, TRUE,
+                                       MM_BASE_CALL_SUPPORTS_RINGING_TO_ACTIVE,  TRUE,
+                                       NULL));
+}
+
+/*****************************************************************************/
+/* Messaging: received texts are with shannond */
+
+#define SMS_WATCH_RETRY_SECS 5
+
+/* shannond "sms list": one "<id> <PDU>" line per text, or per part of one */
+static void
+sms_list_thread (GTask        *task,
+                 gpointer      source,
+                 gpointer      task_data,
+                 GCancellable *cancellable)
+{
+    GError *error = NULL;
+    gchar  *reply;
+
+    reply = mm_shannond_request ("sms list", &error);
+    if (!reply)
+        g_task_return_error (task, error);
+    else
+        g_task_return_pointer (task, reply, g_free);
+}
+
+static void
+sms_list_ready (MMBroadbandModemShannon *self,
+                GAsyncResult            *res,
+                gpointer                 user_data)
+{
+    g_autoptr(MMSmsList)  list = NULL;
+    g_autoptr(GError)     error = NULL;
+    g_autofree gchar     *reply = NULL;
+    g_auto(GStrv)         lines = NULL;
+    guint                 i;
+
+    reply = g_task_propagate_pointer (G_TASK (res), &error);
+    if (!reply) {
+        mm_obj_warn (self, "couldn't list the received texts: %s", error->message);
+        return;
+    }
+    g_object_get (self, MM_IFACE_MODEM_MESSAGING_SMS_LIST, &list, NULL);
+    if (!list)
+        return;
+
+    lines = g_strsplit (reply, "\n", -1);
+    for (i = 0; lines[i]; i++) {
+        g_auto(GStrv)      words = g_strsplit (lines[i], " ", 2);
+        g_autoptr(GError)  part_error = NULL;
+        MMSmsPart         *part;
+        guint64            id;
+
+        if (g_strv_length (words) != 2 ||
+            !g_ascii_string_to_unsigned (words[0], 10, 1, G_MAXUINT - 1, &id, NULL) ||
+            mm_sms_list_has_part (list, MM_SHANNON_SMS_STORAGE, id))
+            continue;
+        part = mm_sms_part_3gpp_new_from_pdu (id, words[1], self, &part_error);
+        if (!part) {
+            mm_obj_warn (self, "couldn't parse received text %u: %s", (guint) id, part_error->message);
+            continue;
+        }
+        mm_iface_modem_messaging_take_part (MM_IFACE_MODEM_MESSAGING (self), part,
+                                            MM_SMS_STATE_RECEIVED, MM_SHANNON_SMS_STORAGE);
+    }
+}
+
+static void
+sms_list_update (MMBroadbandModemShannon *self)
+{
+    GTask *task;
+
+    task = g_task_new (self, NULL, (GAsyncReadyCallback) sms_list_ready, NULL);
+    g_task_run_in_thread (task, sms_list_thread);
+    g_object_unref (task);
+}
+
+/* shannond "sms watch" and "calls watch": a line at once and after every new
+ * text or change of a call. ModemManager's own polling stops when a call is
+ * active, and wouldn't see it end. */
+typedef struct {
+    GWeakRef           modem;
+    GCancellable      *cancellable;
+    GSocketConnection *connection;
+    GDataInputStream  *input;
+} SmsWatch;
+
+static void sms_watch_connect (SmsWatch *watch);
+
+static void
+sms_watch_free (SmsWatch *watch)
+{
+    g_weak_ref_clear (&watch->modem);
+    g_clear_object (&watch->input);
+    g_clear_object (&watch->connection);
+    g_object_unref (watch->cancellable);
+    g_slice_free (SmsWatch, watch);
+}
+
+static gboolean
+sms_watch_retry (SmsWatch *watch)
+{
+    if (g_cancellable_is_cancelled (watch->cancellable))
+        sms_watch_free (watch);
+    else
+        sms_watch_connect (watch);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+sms_watch_lost (SmsWatch     *watch,
+                const GError *error)
+{
+    g_autoptr(MMBroadbandModemShannon) self = NULL;
+
+    self = g_weak_ref_get (&watch->modem);
+    if (!self || g_cancellable_is_cancelled (watch->cancellable)) {
+        sms_watch_free (watch);
+        return;
+    }
+    mm_obj_dbg (self, "not connected to shannond for new texts: %s",
+                error ? error->message : "connection closed");
+    g_clear_object (&watch->input);
+    g_clear_object (&watch->connection);
+    g_timeout_add_seconds (SMS_WATCH_RETRY_SECS, (GSourceFunc) sms_watch_retry, watch);
+}
+
+static void
+sms_watch_line_ready (GDataInputStream *input,
+                      GAsyncResult     *res,
+                      SmsWatch         *watch)
+{
+    g_autoptr(MMBroadbandModemShannon)  self = NULL;
+    g_autoptr(GError)                   error = NULL;
+    g_autofree gchar                   *line = NULL;
+
+    line = g_data_input_stream_read_line_finish (input, res, NULL, &error);
+    self = g_weak_ref_get (&watch->modem);
+    if (!line || !self || g_cancellable_is_cancelled (watch->cancellable)) {
+        sms_watch_lost (watch, error);
+        return;
+    }
+    if (!g_strcmp0 (line, "sms"))
+        sms_list_update (self);
+    else if (!g_strcmp0 (line, "calls"))
+        voice_load_call_list (MM_IFACE_MODEM_VOICE (self), (GAsyncReadyCallback) call_list_ready, NULL);
+    g_data_input_stream_read_line_async (input, G_PRIORITY_DEFAULT, watch->cancellable,
+                                         (GAsyncReadyCallback) sms_watch_line_ready, watch);
+}
+
+static void
+sms_watch_connect_ready (GSocketClient *client,
+                         GAsyncResult  *res,
+                         SmsWatch      *watch)
+{
+    static const gchar command[] = "sms watch\ncalls watch\n";
+    g_autoptr(GError)  error = NULL;
+
+    watch->connection = g_socket_client_connect_finish (client, res, &error);
+    /* a few bytes on a new local socket: doesn't block */
+    if (!watch->connection ||
+        !g_output_stream_write_all (g_io_stream_get_output_stream (G_IO_STREAM (watch->connection)),
+                                    command, sizeof (command) - 1, NULL,
+                                    watch->cancellable, &error)) {
+        sms_watch_lost (watch, error);
+        return;
+    }
+    watch->input = g_data_input_stream_new (g_io_stream_get_input_stream (G_IO_STREAM (watch->connection)));
+    g_data_input_stream_read_line_async (watch->input, G_PRIORITY_DEFAULT, watch->cancellable,
+                                         (GAsyncReadyCallback) sms_watch_line_ready, watch);
+}
+
+static void
+sms_watch_connect (SmsWatch *watch)
+{
+    g_autoptr(GSocketClient)  client = NULL;
+    g_autoptr(GSocketAddress) address = NULL;
+
+    client = g_socket_client_new ();
+    address = g_unix_socket_address_new (MM_SHANNOND_SOCKET);
+    g_socket_client_connect_async (client, G_SOCKET_CONNECTABLE (address), watch->cancellable,
+                                   (GAsyncReadyCallback) sms_watch_connect_ready, watch);
+}
+
+static void
+sms_watch_stop (MMBroadbandModemShannon *self)
+{
+    if (self->sms_watch)
+        g_cancellable_cancel (self->sms_watch);
+    g_clear_object (&self->sms_watch);
+}
+
+static void
+sms_watch_start (MMBroadbandModemShannon *self)
+{
+    SmsWatch *watch;
+
+    sms_watch_stop (self);
+    self->sms_watch = g_cancellable_new ();
+    watch = g_slice_new0 (SmsWatch);
+    g_weak_ref_init (&watch->modem, self);
+    watch->cancellable = g_object_ref (self->sms_watch);
+    sms_watch_connect (watch);
+}
+
+/* The first line of the watch loads the texts shannond already has, so the
+ * initial list stays the CP's own (the SIM's). */
+static void
+messaging_setup_unsolicited_events (MMIfaceModemMessaging *self,
+                                    GAsyncReadyCallback    callback,
+                                    gpointer               user_data)
+{
+    sms_watch_start (MM_BROADBAND_MODEM_SHANNON (self));
+    iface_modem_messaging_parent->setup_unsolicited_events (self, callback, user_data);
+}
+
+static void
+messaging_cleanup_unsolicited_events (MMIfaceModemMessaging *self,
+                                      GAsyncReadyCallback    callback,
+                                      gpointer               user_data)
+{
+    sms_watch_stop (MM_BROADBAND_MODEM_SHANNON (self));
+    iface_modem_messaging_parent->cleanup_unsolicited_events (self, callback, user_data);
+}
+
+static MMBaseSms *
+messaging_create_sms (MMIfaceModemMessaging *self)
+{
+    return mm_sms_shannon_new (MM_BASE_MODEM (self));
 }
 
 /*****************************************************************************/
@@ -319,6 +1348,13 @@ mm_broadband_modem_shannon_init (MMBroadbandModemShannon *self)
 }
 
 static void
+dispose (GObject *object)
+{
+    sms_watch_stop (MM_BROADBAND_MODEM_SHANNON (object));
+    G_OBJECT_CLASS (mm_broadband_modem_shannon_parent_class)->dispose (object);
+}
+
+static void
 iface_modem_init (MMIfaceModemInterface *iface)
 {
     iface_modem_parent = g_type_interface_peek_parent (iface);
@@ -327,8 +1363,47 @@ iface_modem_init (MMIfaceModemInterface *iface)
     iface->load_supported_capabilities_finish = load_supported_capabilities_finish;
     iface->load_current_capabilities = load_current_capabilities;
     iface->load_current_capabilities_finish = load_current_capabilities_finish;
+    iface->load_power_state = load_power_state;
+    iface->load_power_state_finish = load_power_state_finish;
+    iface->modem_power_up = modem_power_up;
+    iface->modem_power_up_finish = modem_power_up_finish;
+    iface->modem_power_down = modem_power_down;
+    iface->modem_power_down_finish = modem_power_down_finish;
+    iface->load_signal_quality = load_signal_quality;
+    iface->load_signal_quality_finish = load_signal_quality_finish;
     iface->create_bearer = create_bearer;
     iface->create_bearer_finish = create_bearer_finish;
+}
+
+static void
+iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface)
+{
+    iface_modem_3gpp_parent = g_type_interface_peek_parent (iface);
+
+    iface->setup_unsolicited_registration_events = setup_unsolicited_registration_events;
+    iface->run_registration_checks_finish = run_registration_checks_finish;
+    iface->load_operator_name = load_operator_name;
+    iface->load_operator_name_finish = load_operator_name_finish;
+}
+
+static void
+iface_modem_3gpp_ussd_init (MMIfaceModem3gppUssdInterface *iface)
+{
+    iface->check_support = ussd_true;
+    iface->check_support_finish = ussd_true_finish;
+    /* replies come as the answer to the request */
+    iface->setup_unsolicited_events = ussd_true;
+    iface->setup_unsolicited_events_finish = ussd_true_finish;
+    iface->enable_unsolicited_events = ussd_true;
+    iface->enable_unsolicited_events_finish = ussd_true_finish;
+    iface->disable_unsolicited_events = ussd_true;
+    iface->disable_unsolicited_events_finish = ussd_true_finish;
+    iface->cleanup_unsolicited_events = ussd_true;
+    iface->cleanup_unsolicited_events_finish = ussd_true_finish;
+    iface->send = ussd_send;
+    iface->send_finish = ussd_send_finish;
+    iface->cancel = ussd_cancel;
+    iface->cancel_finish = ussd_cancel_finish;
 }
 
 static void
@@ -342,9 +1417,21 @@ iface_modem_voice_init (MMIfaceModemVoiceInterface *iface)
 }
 
 static void
+iface_modem_messaging_init (MMIfaceModemMessagingInterface *iface)
+{
+    iface_modem_messaging_parent = g_type_interface_peek_parent (iface);
+
+    iface->setup_unsolicited_events = messaging_setup_unsolicited_events;
+    iface->cleanup_unsolicited_events = messaging_cleanup_unsolicited_events;
+    iface->create_sms = messaging_create_sms;
+}
+
+static void
 mm_broadband_modem_shannon_class_init (MMBroadbandModemShannonClass *klass)
 {
     MMBroadbandModemClass *broadband_modem_class = MM_BROADBAND_MODEM_CLASS (klass);
+
+    G_OBJECT_CLASS (klass)->dispose = dispose;
 
     broadband_modem_class->setup_ports = setup_ports;
     broadband_modem_class->enabling_modem_init = enabling_modem_init;

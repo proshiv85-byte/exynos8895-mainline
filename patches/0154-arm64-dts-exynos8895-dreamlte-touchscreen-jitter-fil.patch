@@ -1,7 +1,7 @@
 From a9ad22cab36f6bc47b060925b8343a5ab1b1091d Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Wed, 16 Dec 2026 21:02:20 +0000
-Subject: [PATCH 154/163] arm64: dts: exynos8895-dreamlte: touchscreen jitter
+Subject: [PATCH 154/169] arm64: dts: exynos8895-dreamlte: touchscreen jitter
  filter
 
 The S6SY761 reports single steps on a 4096 x 4096 grid over a 69 x 142 mm
