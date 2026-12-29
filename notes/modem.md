@@ -7,8 +7,10 @@ plugin, see below): registration, voice calls and mobile data. Call audio
 (downlink, earpiece) works on the `wip-call-audio` kernel branch, not merged
 yet. Since 2026-12-27 also texts both ways, answering calls and suspend with
 the CP up (a call or a text wakes the phone), tested on a Galaxy S8 with an EE
-SIM and on the S8+. The call uplink (mic) on this kernel, PIN entry and
-IMS/VoLTE runs outside the modem, see [Voice over LTE](#voice-over-lte).
+SIM and on the S8+. The call uplink (mic) through the CP on this
+kernel is untested and PIN entry is missing. Voice over LTE works since
+2026-12-29 and doesn't use the CP for the sound, see
+[Voice over LTE](#voice-over-lte).
 
 ## Pieces
 
