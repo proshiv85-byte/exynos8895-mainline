@@ -25,6 +25,7 @@ if [ ! -d "$W/src" ]; then
 	git -C "$W/src" apply "$PWD"/0004-exynos8895-soft-isp-highlight-desaturation.patch
 	git -C "$W/src" apply "$PWD"/0005-exynos8895-soft-isp-steady-exposure-local-af.patch
 	git -C "$W/src" apply "$PWD"/0006-exynos8895-soft-isp-awb-without-clipped-pixels.patch
+	git -C "$W/src" apply "$PWD"/0007-simple-lens-power-only-while-in-use.patch
 fi
 tar -C "$W/src" --exclude=.git -czf - . | $PH 'rm -rf /root/cam/libcamera && mkdir -p /root/cam/libcamera && tar -C /root/cam/libcamera -xzf -'
 $PH "QCAM=$QCAM; "'cd /root/cam/libcamera &&

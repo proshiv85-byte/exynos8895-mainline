@@ -1,0 +1,120 @@
+simple: power the lens only while the camera is in use
+
+libcamera opens the lens device when it finds the camera and never closes
+it, and the lens drivers power the lens while their device is open. The
+rear camera of the Galaxy S8 family powers its whole module with the lens:
+sensor, companion chip and the optical image stabilisation, from boot on.
+That could be heard as a quiet hiss or buzz from the phone.
+
+Close the lens device after reading its controls, open it when the camera
+is acquired and close it when it is released.
+
+--- a/include/libcamera/internal/camera_lens.h
++++ b/include/libcamera/internal/camera_lens.h
+@@ -27,6 +27,8 @@
+ 	~CameraLens();
+ 
+ 	int init();
++	int open();
++	void close();
+ 	int setFocusPosition(int32_t position);
+ 
+ 	const std::string &model() const { return model_; }
+--- a/src/libcamera/camera_lens.cpp
++++ b/src/libcamera/camera_lens.cpp
+@@ -73,10 +73,48 @@
+ 		return ret;
+ 
+ 	model_ = subdev_->model();
++
++	/* An open lens device keeps the lens powered, see open() */
++	subdev_->close();
++
++	return 0;
++}
++
++/**
++ * \brief Open the lens device
++ *
++ * The lens drivers power the lens as long as their device is open, and with it
++ * in some camera modules the sensor and the optical image stabilisation. The
++ * device is thus closed after init(), and only open while the camera is in use.
++ *
++ * \return 0 on success or a negative error code otherwise
++ */
++int CameraLens::open()
++{
++	if (subdev_->isOpen())
++		return 0;
++
++	/* A new instance, as opening one twice lists its controls twice */
++	std::unique_ptr<V4L2Subdevice> subdev = std::make_unique<V4L2Subdevice>(entity_);
++	int ret = subdev->open();
++	if (ret < 0)
++		return ret;
++
++	subdev_ = std::move(subdev);
+ 	return 0;
+ }
+ 
+ /**
++ * \brief Close the lens device, the lens loses its power
++ *
++ * The controls() stay valid.
++ */
++void CameraLens::close()
++{
++	subdev_->close();
++}
++
++/**
+  * \brief This function sets the focal point of the lens to a specific position.
+  * \param[in] position The focal point of the lens
+  *
+@@ -86,6 +124,9 @@
+  */
+ int CameraLens::setFocusPosition(int32_t position)
+ {
++	if (!subdev_->isOpen())
++		return -EINVAL;
++
+ 	ControlList lensCtrls(subdev_->controls());
+ 	lensCtrls.set(V4L2_CID_FOCUS_ABSOLUTE, static_cast<int32_t>(position));
+ 
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -445,6 +445,8 @@
+ 
+ protected:
+ 	int queueRequestDevice(Camera *camera, Request *request) override;
++	bool acquireDevice(Camera *camera) override;
++	void releaseDevice(Camera *camera) override;
+ 
+ private:
+ 	static constexpr unsigned int kMaxQueuedRequestsDevice = 4;
+@@ -1806,6 +1808,25 @@
+ 		return data->video_->exportBuffers(count, buffers);
+ }
+ 
++/* The lens is powered while its device is open: only while the camera is in use */
++bool SimplePipelineHandler::acquireDevice(Camera *camera)
++{
++	CameraLens *lens = cameraData(camera)->sensor_->focusLens();
++
++	if (lens && lens->open() < 0)
++		LOG(SimplePipeline, Warning) << "Cannot open the lens, no autofocus";
++
++	return true;
++}
++
++void SimplePipelineHandler::releaseDevice(Camera *camera)
++{
++	CameraLens *lens = cameraData(camera)->sensor_->focusLens();
++
++	if (lens)
++		lens->close();
++}
++
+ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlList *controls)
+ {
+ 	SimpleCameraData *data = cameraData(camera);
