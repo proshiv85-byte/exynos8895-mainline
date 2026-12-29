@@ -8,7 +8,7 @@ plugin, see below): registration, voice calls and mobile data. Call audio
 yet. Since 2026-12-27 also texts both ways, answering calls and suspend with
 the CP up (a call or a text wakes the phone), tested on a Galaxy S8 with an EE
 SIM and on the S8+. The call uplink (mic) on this kernel, PIN entry and
-IMS/VoLTE are untested or missing.
+IMS/VoLTE runs outside the modem, see [Voice over LTE](#voice-over-lte).
 
 ## Pieces
 
@@ -129,6 +129,48 @@ uses the normal playback route to UAIF0 and the device path (`incall_nb-handset`
 `abox-vss` driver only clears a magic word at `cp_size + 0x500000` in the
 shared memory.
 
+## Voice over LTE
+
+The CP only carries the packets of a VoLTE call; the signalling and the voice
+run on the application processor, as in Samsung's imsservice. The sound is
+normal playback and capture, so it doesn't need the CP's call audio path.
+`tools/modem/imsd.py` is the client, `imsc` its command line:
+
+    AUDIO_USER=<who runs PulseAudio> python3 tools/modem/imsd.py &
+    tools/modem/imsc status | dial <number> | answer | hangup
+
+It needs shannond and ModemManager running (the IMSI and IMEI come from
+there), `CONFIG_XFRM_USER`, `CONFIG_INET_ESP` and `CONFIG_CRYPTO_NULL` in the
+kernel (in `config/exynos8895.fragment`), iproute2, the PulseAudio tools,
+opencore-amr, and vo-amrwbenc for HD voice (`libvo-amrwbenc.so.0`, installed
+or next to `imsd.py`; without it calls use narrowband AMR). PulseAudio needs a
+real microphone source (`module-alsa-source device=hw:0,0`): the monitor of
+the speaker is never used, and without a source the call sends silence.
+
+How a registration goes:
+
+- `pdp ims 2` defines a context with the APN `ims`. The last byte of
+  DefinePdpContext asks for the call servers (P-CSCF): 1 IPv4, 2 IPv6, 3 both.
+  Their IPv4 addresses are in the IP configuration (`0d09`) from byte 30 of
+  the packet, three at most (`pdp pcscf 2`). The connection is `rmnet1`.
+- The first REGISTER gets a 401 with RAND and AUTN. The SIM answers through
+  IPC `05 09` (`aka <RAND> <AUTN>`): type 2 for the USIM, then RAND and AUTN,
+  each with its length; the answer has RES, CK and IK. AT+CSIM is refused.
+- IK keys four ESP states in transport mode (3GPP TS 33.203), RES is the
+  password of the second REGISTER (AKAv1-MD5).
+- The network sends requests over UDP to our server port. The answers have to
+  leave from the client port to its server port. Sent back to where the
+  request came from they are lost: the network repeats the INVITE and then
+  rings the phone over the older network.
+
+The microphones are quiet, and Samsung's call software raises the level; imsd
+has a level control for that (up to 24 dB). It logs the level of the speech at
+the end of a call.
+
+Limits: IPv4 only, one call at a time, no ringing or dialer, no key presses
+during a call, no handover to the older networks, and no emergency calls
+(`imsc` refuses the numbers it knows). Tested on one network.
+
 ## ModemManager
 
 The AT channel is also a WWAN AT port, `/dev/wwan0at0`, while the CP is
@@ -155,7 +197,11 @@ Use: `MM=1 tools/modem/modem-up.sh` (shannond sets up the radio and the LTE
 profile, then ModemManager takes over), then `mmcli -m any
 --simple-connect="apn=internet"`, `mmcli -m any
 --voice-create-call="number=..."` and `mmcli -o <call> --start`.
-`modemmanager.initd` is an OpenRC service. shannond runs
+`modemmanager.initd` is an OpenRC service. It starts ModemManager with
+`--test-quick-suspend-resume`: otherwise ModemManager drops the modem before
+each sleep and adds it again, disabled, after it, and without NetworkManager
+nothing enables it. The CP's own reports (`0f36`, `0805`) still wake the phone
+about 10 s after the last data. shannond runs
 `tools/modem/call-audio.sh` when a call starts and ends (WIP kernel only).
 
 Call audio limits: the voice firmware on the ABOX meets the CP once per
@@ -168,6 +214,7 @@ ABOX firmware again while the CP runs hangs the phone.
   (and `nv_data.bin.md5`)
 - call audio: from the `wip-call-audio` branch into proper code (ALSA or
   driver-side call routing), uplink test, ABOX restart for a new CP
+- VoLTE: start at boot, ringing, key presses, other networks
 - a dialer (Plasma Dialer or GNOME Calls, not packaged on ARMtix)
 - CP crash handling (CRASH_EXIT, watchdog), suspend with the CP running
   (wakelock/status bits), DT binding and cleanup for upstream

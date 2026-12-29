@@ -30,7 +30,13 @@
 #                           shannond finds one for the SIM by itself, see AUTO_APN
 #   pdp auto <cid> <n>      as "pdp define", with the SIM's n-th settings (from 0),
 #                           see AUTO_APN: "apn <name>", or "none" after the last
+#   pdp ims <cid>           define the PDP context for voice over LTE: APN "ims", and
+#                           the network's call servers (P-CSCF) with the IP configuration
+#   pdp pcscf <cid>         the call servers the network gave, "none" without
 #   pdp up|down <cid>       activate / deactivate the PDP context
+#   aka <RAND> <AUTN>       the SIM's answer (USIM) to an authentication challenge, all
+#                           in hex: "ok <RES> <CK> <IK>", "sync <AUTS>" (the SIM wants
+#                           a newer challenge) or "error ..."
 #   dial <number>           voice call (ATD<number>;)
 #   answer                  answer the ringing call (ATA)
 #   hangup                  end the voice calls (AT+CHUP)
@@ -175,7 +181,7 @@ def ipc_send(body):
     mseq = (mseq + 1) & 0xff or 1
     pkt = struct.pack('<HBB', 4 + len(body), mseq, 0) + body
     os.write(ipc, pkt)
-    if body[:2] in (b'\x04\x01', b'\x0c\x08', b'\x0d\x04', b'\x0d\x14'):   # texts and logins stay out of the log
+    if body[:2] in (b'\x04\x01', b'\x05\x09', b'\x0c\x08', b'\x0d\x04', b'\x0d\x14'):   # texts and logins stay out of the log
         log('ipc <-', pkt[:7].hex(' '), '... %d bytes' % len(pkt))
     else:
         log('ipc <-', pkt[:40].hex(' '))
@@ -211,8 +217,10 @@ def msg_mobile_data(on):
     return bytes([0x0d, 0x1d, 0x03, int(on), int(on)])
 
 
-def msg_define_pdp(cid, apn):
-    return bytes([0x0d, 0x01, 0x03, 1, cid, 2]) + apn.encode().ljust(101, b'\0') + bytes(23)
+def msg_define_pdp(cid, apn, pcscf=False):
+    # the last byte asks for the network's call servers: 1 IPv4, 2 IPv6, 3 both
+    return (bytes([0x0d, 0x01, 0x03, 1, cid, 2]) + apn.encode().ljust(101, b'\0') +
+            bytes(22) + bytes([int(pcscf)]))
 
 
 # The RIL has two layouts for a login: 100 bytes each for user and password if
@@ -716,6 +724,8 @@ def ussd_input(g, i, ty, aseq, d):
 
 
 def status_tick():
+    if aka_wait and time.time() > aka_wait[2]:
+        aka_done('error no answer from the SIM')
     if radio_wait and time.time() > radio_wait[3]:
         radio_done('error no answer from the modem')
     if ussd_wait and time.time() > ussd_wait[2]:
@@ -734,6 +744,44 @@ sms_smsc = b''
 sms_step = None
 sms_seq = 0
 sms_deadline = 0
+
+
+# ------------------------------------------------------------ SIM authentication (IMS)
+aka_wait = None         # (conn, mseq, deadline)
+pcscf = {}              # cid: the network's call servers
+
+
+def msg_aka(rand, autn):
+    # type 2: USIM (0: ISIM), then both with their lengths (IpcTxDoUiccAuth)
+    return bytes([0x05, 0x09, 0x02, 2, len(rand)]) + rand + bytes([len(autn)]) + autn
+
+
+def aka_done(text):
+    global aka_wait
+    conn, aka_wait = aka_wait[0], None
+    log('aka:', text.split()[0])
+    reply(conn, text)
+
+
+def aka_input(g, i, ty, aseq, d):
+    if not aka_wait:
+        return
+    if (g, i) == (0x05, 0x09) and ty == 2 and len(d) >= 2:
+        # type, result, then length and data: RES, CK, IK (and Kc), or AUTS
+        f, o = [], 2
+        while o < len(d) and d[o] and o + 1 + d[o] <= len(d):
+            f.append(d[o + 1:o + 1 + d[o]].hex())
+            o += 1 + d[o]
+        if d[1] == 0 and len(f) >= 3:
+            aka_done('ok ' + ' '.join(f[:3]))
+        elif d[1] != 0 and f and len(f[0]) == 28:
+            aka_done('sync ' + f[0])
+        else:
+            aka_done('error the SIM refused it (%d)' % d[1])
+    elif (g, i) == (0x80, 0x01) and len(d) >= 5 and aseq == aka_wait[1] and d[:2] == b'\x05\x09':
+        code = d[3] | d[4] << 8
+        if code != 0x8000:
+            aka_done('error the modem refused it (%#06x)' % code)
 
 
 def sms_wait(step, seq):
@@ -852,8 +900,8 @@ def ipc_input(b):
     if (g, i) == (0x04, 0x02):                # a text: its content stays out of the log
         log('ipc 0402 t%d mseq %d aseq %d: %s ...' % (ty, ms, a, d[:6].hex(' ')))
         return sms_input(d)
-    if (g, i) in ((0x0a, 0x02), (0x0c, 0x08), (0x02, 0x06), (0x02, 0x02), (0x0c, 0x06)):
-        # the IMSI, USSD (balances), callers
+    if (g, i) in ((0x0a, 0x02), (0x0c, 0x08), (0x02, 0x06), (0x02, 0x02), (0x0c, 0x06), (0x05, 0x09)):
+        # the IMSI, USSD (balances), callers, keys
         log('ipc %02x%02x t%d mseq %d aseq %d: ...' % (g, i, ty, ms, a))
     else:
         log('ipc %02x%02x t%d mseq %d aseq %d: %s' % (g, i, ty, ms, a, d[:72].hex(' ')))
@@ -904,7 +952,11 @@ def ipc_input(b):
         subprocess.run(['ip', 'link', 'set', dev, 'up'])
         with open('/run/shannon-%s.dns' % dev, 'w') as f:
             f.write(''.join('nameserver %s\n' % x for x in dns))
+        # the network's call servers, if "pdp ims" asked for them
+        pcscf[cid] = [x for x in ('.'.join(map(str, d[o:o + 4])) for o in range(23, 35, 4))
+                      if len(d) >= 35 and x != '0.0.0.0']
     radio_input(g, i, ty, a, d)
+    aka_input(g, i, ty, a, d)
 
 
 # ------------------------------------------------------------ RFS
@@ -1001,7 +1053,7 @@ def reply(conn, text):
 
 
 def command(conn, line):
-    global auto_apn, ussd_wait
+    global auto_apn, ussd_wait, aka_wait
     w = line.split()
     if not w:
         return reply(conn, '')
@@ -1051,6 +1103,20 @@ def command(conn, line):
             s = ipc_send(msg_define_pdp(int(w[2]), apn_arg(w[3])))
             logins[int(w[2])] = login
             auto_cids.pop(int(w[2]), None)
+        elif w[:2] == ['pdp', 'ims']:
+            s = ipc_send(msg_define_pdp(int(w[2]), 'ims', pcscf=True))
+            logins.pop(int(w[2]), None)
+            auto_cids.pop(int(w[2]), None)
+        elif w[:2] == ['pdp', 'pcscf']:
+            return reply(conn, ' '.join(pcscf.get(int(w[2]), [])) or 'none')
+        elif w[0] == 'aka':
+            if aka_wait:
+                return reply(conn, 'error busy')
+            rand, autn = bytes.fromhex(w[1]), bytes.fromhex(w[2])
+            if len(rand) != 16 or len(autn) != 16:
+                raise ValueError('RAND and AUTN have 16 bytes')
+            aka_wait = (conn, ipc_send(msg_aka(rand, autn)), time.time() + 15)
+            return
         elif w[:2] == ['pdp', 'lte']:
             s = ipc_send(msg_lte_attach(int(w[2]), apn_arg(w[3]), login_args(w[4:])))
             auto_apn = False
