@@ -1,0 +1,71 @@
+From 0daa9f8839451e58bea703652accff5ba6c8ec2f Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 23 Dec 2026 09:13:52 +0000
+Subject: [PATCH 176/180] ASoC: samsung: exynos8895-abox: stop the A-Box in the
+ vendor's order
+
+Before the vendor kernel powers the A-Box domain off, it waits for the
+Cortex-A7 to reach WFI after ABOX_SUSPEND, and ABOX_SYSPOWER_CTRL, the A-Box's
+request for DRAM, is clear: it is only set while the firmware boots or a stream
+runs. Ours took the power away at once and left the request set since the boot.
+
+Do both the vendor's way, and report a DMA that is still running: candidates
+for the refused power off.
+
+The refused power off is rare (caught twice on a Galaxy S8), so it isn't proven
+that this cures it: none in 60 suspend-to-idle cycles since.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ sound/soc/samsung/exynos8895-abox.c | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/samsung/exynos8895-abox.c b/sound/soc/samsung/exynos8895-abox.c
+index 0fc065894..1054e9b7a 100644
+--- a/sound/soc/samsung/exynos8895-abox.c
++++ b/sound/soc/samsung/exynos8895-abox.c
+@@ -79,6 +79,7 @@
+ #define PMU_CA7_OPTION		0x2528
+ #define CA7_LOCAL_PWR_CFG	BIT(0)
+ #define CA7_STATUS_ON		BIT(0)
++#define CA7_STATUS_WFI		BIT(28)
+ #define CA7_ENABLE_CPU		BIT(15)
+ #define CA7_OPTION_PD_BIT16	BIT(16)	/* set by the vendor abox_off sequence */
+ 
+@@ -1173,7 +1174,7 @@ static int abox_power_down(struct abox *abox)
+ 	struct abox_ipc_msg msg = { .ipcid = IPC_SYSTEM };
+ 	ktime_t start;
+ 	u32 status;
+-	int ret;
++	int ret, i;
+ 
+ 	start = ktime_get();
+ 	msg.msg.system.msgtype = ABOX_SUSPEND;
+@@ -1181,6 +1182,11 @@ static int abox_power_down(struct abox *abox)
+ 
+ 	abox->booted = false;
+ 	abox->version = 0;	/* no IPC until BOOT_DONE */
++	/* the vendor driver waits for WFI before it takes the power away */
++	if (regmap_read_poll_timeout(abox->pmu, PMU_CA7_STATUS, status,
++				     status & CA7_STATUS_WFI, 10, 5000))
++		dev_warn(abox->dev, "firmware not idle after ABOX_SUSPEND (%08x)\n",
++			 status);
+ 	regmap_update_bits(abox->pmu, PMU_CA7_OPTION, CA7_ENABLE_CPU, 0);
+ 	regmap_update_bits(abox->pmu, PMU_CA7_CONFIGURATION, CA7_LOCAL_PWR_CFG, 0);
+ 	/*
+@@ -1196,6 +1202,15 @@ static int abox_power_down(struct abox *abox)
+ 	else
+ 		dev_dbg(abox->dev, "Cortex-A7 down after %lld us\n",
+ 			ktime_us_delta(ktime_get(), start));
++	/* a DMA still running would keep the domain's bus port busy */
++	for (i = 0; i < ARRAY_SIZE(abox_dma); i++) {
++		status = readl(abox->sfr + abox_dma[i].status);
++		if (status & DMA_PROGRESS)
++			dev_warn(abox->dev, "DMA %d still running (%08x)\n", i,
++				 status);
++	}
++	/* DRAM access off: the vendor driver holds it only while it is used */
++	writel(0, abox->sfr + ABOX_SYSPOWER_CTRL);
+ 	abox_pd_save(abox);
+ 	regmap_update_bits(abox->pmu, PMU_CA7_OPTION, CA7_OPTION_PD_BIT16,
+ 			   CA7_OPTION_PD_BIT16);

@@ -1,0 +1,79 @@
+From 8da0e37037a4f7e1300bc95666a8d54a02765a56 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 20 Dec 2026 18:28:35 +0000
+Subject: [PATCH 175/180] ASoC: samsung: exynos8895-abox: give up a suspend if
+ the Cortex-A7 stays on
+
+The A-Box domain only powers off once its Cortex-A7 is down. If it stays
+on, genpd's power off fails, and the first A-Box register access after
+resume hangs the system.
+
+Return -EBUSY from the system suspend in that case, and power cycle the
+domain and boot the firmware again once tasks run, as after an aborted
+suspend. Log how long the A7 takes to go down at debug level.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ sound/soc/samsung/exynos8895-abox.c | 22 ++++++++++++++++++++--
+ 1 file changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/samsung/exynos8895-abox.c b/sound/soc/samsung/exynos8895-abox.c
+index 658d47ba7..0fc065894 100644
+--- a/sound/soc/samsung/exynos8895-abox.c
++++ b/sound/soc/samsung/exynos8895-abox.c
+@@ -1168,12 +1168,14 @@ static int abox_pd_restore(struct abox *abox)
+  * PMU CAL saves and leaves the domain free to power off; power up restores
+  * it and boots the firmware again once the domain is back on.
+  */
+-static void abox_power_down(struct abox *abox)
++static int abox_power_down(struct abox *abox)
+ {
+ 	struct abox_ipc_msg msg = { .ipcid = IPC_SYSTEM };
++	ktime_t start;
+ 	u32 status;
+ 	int ret;
+ 
++	start = ktime_get();
+ 	msg.msg.system.msgtype = ABOX_SUSPEND;
+ 	abox_ipc(abox, &msg);
+ 
+@@ -1191,6 +1193,9 @@ static void abox_power_down(struct abox *abox)
+ 	if (ret)
+ 		dev_warn(abox->dev, "Cortex-A7 does not power down (%08x)\n",
+ 			 status);
++	else
++		dev_dbg(abox->dev, "Cortex-A7 down after %lld us\n",
++			ktime_us_delta(ktime_get(), start));
+ 	abox_pd_save(abox);
+ 	regmap_update_bits(abox->pmu, PMU_CA7_OPTION, CA7_OPTION_PD_BIT16,
+ 			   CA7_OPTION_PD_BIT16);
+@@ -1198,6 +1203,7 @@ static void abox_power_down(struct abox *abox)
+ 	/* no A-Box register access while the domain is off */
+ 	disable_irq(abox->irq);
+ 	pinctrl_pm_select_sleep_state(abox->dev);
++	return ret;
+ }
+ 
+ static int abox_power_up(struct abox *abox)
+@@ -1279,8 +1285,20 @@ static int abox_suspend(struct device *dev)
+ 	}
+ 	mutex_lock(&abox->hw_lock);
+ 	if (abox->booted) {
+-		abox_power_down(abox);
+ 		abox->suspended = true;
++		if (abox_power_down(abox)) {
++			/*
++			 * With the Cortex-A7 still on the domain does not
++			 * power off, and the first register access after
++			 * resume hangs the bus. Give up this suspend; once
++			 * tasks run again, power cycle the domain and boot
++			 * the firmware, as after an aborted suspend.
++			 */
++			abox->suspended = false;
++			queue_work(system_freezable_wq, &abox->resume_work);
++			mutex_unlock(&abox->hw_lock);
++			return -EBUSY;
++		}
+ 	}
+ 	mutex_unlock(&abox->hw_lock);
+ 	return 0;

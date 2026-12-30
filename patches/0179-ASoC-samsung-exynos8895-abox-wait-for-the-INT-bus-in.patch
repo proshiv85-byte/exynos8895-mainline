@@ -1,0 +1,66 @@
+From 745446959ebcf0b43edb6eba9f8cfc12ab80ec6c Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 16:41:35 +0000
+Subject: [PATCH 179/180] ASoC: samsung: exynos8895-abox: wait for the INT bus
+ in voice mode
+
+The driver probes before the INT bus driver and went on without it, so
+nothing held the bus up in a call. At its idle speed of 178 MHz only the ends
+of words came through; held at 533 MHz speech is clear. The vendor kernel
+keeps it at 400 MHz or more.
+
+Defer the probe until the bus is there, before the domain is powered.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ sound/soc/samsung/exynos8895-abox.c | 19 +++++++++++++------
+ 1 file changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/sound/soc/samsung/exynos8895-abox.c b/sound/soc/samsung/exynos8895-abox.c
+index d7bb47be0..11f570e52 100644
+--- a/sound/soc/samsung/exynos8895-abox.c
++++ b/sound/soc/samsung/exynos8895-abox.c
+@@ -1983,12 +1983,19 @@ static int abox_voice_init(struct abox *abox)
+ 
+ 	/* to become an interconnect path in the device tree */
+ 	np = of_find_node_by_path("/bus-int");
++	if (np && !of_device_is_available(np)) {
++		of_node_put(np);
++		np = NULL;
++	}
+ 	devfreq = np ? devfreq_get_devfreq_by_node(np) : ERR_PTR(-ENODEV);
++	/* calls break up when the INT bus is slow: wait for its driver */
++	if (np && PTR_ERR_OR_ZERO(devfreq) == -ENODEV)
++		devfreq = ERR_PTR(-EPROBE_DEFER);
+ 	of_node_put(np);
+ 	if (PTR_ERR_OR_ZERO(devfreq) == -EPROBE_DEFER)
+-		return -EPROBE_DEFER;
++		return dev_err_probe(abox->dev, -EPROBE_DEFER, "INT bus\n");
+ 	if (IS_ERR(devfreq)) {
+-		dev_warn(abox->dev, "no INT bus, calls at 590 MHz at most\n");
++		dev_warn(abox->dev, "no INT bus, calls may break up\n");
+ 	} else {
+ 		ret = dev_pm_qos_add_request(devfreq->dev.parent, &abox->int_qos,
+ 					     DEV_PM_QOS_MIN_FREQUENCY, 0);
+@@ -2050,6 +2057,10 @@ static int abox_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, abox);
+ 
++	ret = abox_voice_init(abox);
++	if (ret)
++		return dev_err_probe(dev, ret, "voice setup\n");
++
+ 	/* keeps the power domain on; CMU_ABOX would be reset otherwise */
+ 	ret = devm_pm_runtime_enable(dev);
+ 	if (ret)
+@@ -2058,10 +2069,6 @@ static int abox_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = abox_voice_init(abox);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "voice setup\n");
+-
+ 	ret = abox_setup_memory(abox);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "memory setup\n");

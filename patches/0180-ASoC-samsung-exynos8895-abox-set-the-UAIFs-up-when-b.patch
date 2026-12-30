@@ -1,0 +1,76 @@
+From f9b7362d8ab6097c063ad7df26baf8c144e410bb Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 17:37:46 +0000
+Subject: [PATCH 180/180] ASoC: samsung: exynos8895-abox: set the UAIFs up when
+ both directions open at once
+
+hw_params() left the set-up to the other direction if the DAI was active in
+both. ASoC counts a stream as active from its open, so with playback and
+capture opened together before either's hw_params(), both skipped it. The
+registers usually still held the last stream's settings; after system sleep
+they don't, and the capture got no data (-EIO).
+
+Note which directions have been through hw_params() instead.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ sound/soc/samsung/exynos8895-abox.c | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/samsung/exynos8895-abox.c b/sound/soc/samsung/exynos8895-abox.c
+index 11f570e52..d9ba80c9b 100644
+--- a/sound/soc/samsung/exynos8895-abox.c
++++ b/sound/soc/samsung/exynos8895-abox.c
+@@ -324,6 +324,9 @@ struct abox {
+ 	u32 pointer[2];
+ 	bool buffer_mapped[2];
+ 
++	/* directions whose hw_params found or made the UAIFs set up; under the card's pcm_mutex */
++	unsigned int uaif_users;
++
+ 	/* voice calls, only with voice=1 */
+ 	void __iomem *vss_status;
+ 	void *call_buf[2];
+@@ -1238,9 +1241,14 @@ static int abox_dai_hw_params(struct snd_pcm_substream *substream,
+ 	    audif / bclk > 32)
+ 		return -EINVAL;
+ 
+-	/* the other direction runs: same parameters (symmetric DAI), set up */
+-	if (snd_soc_dai_active(dai) > 1)
++	/*
++	 * The other direction has set it up: same parameters (symmetric DAI).
++	 * That it is open isn't enough, it may not have got here yet.
++	 */
++	if (abox->uaif_users & ~BIT(substream->stream)) {
++		abox->uaif_users |= BIT(substream->stream);
+ 		return 0;
++	}
+ 
+ 	ret = abox_cmu_div(abox, CMU_DIV_AUDIF, AUD_PLL_RATE / audif - 1);
+ 	if (ret)
+@@ -1269,7 +1277,17 @@ static int abox_dai_hw_params(struct snd_pcm_substream *substream,
+ 		    FIELD_PREP(SPUS_MIXP_FORMAT, abox_format(width, channels)));
+ 	abox_update(abox, ABOX_SPUM_CTRL1, SPUM_MIXP_FORMAT,
+ 		    FIELD_PREP(SPUM_MIXP_FORMAT, abox_format(width, channels)));
++	abox->uaif_users |= BIT(substream->stream);
++
++	return 0;
++}
++
++static int abox_dai_hw_free(struct snd_pcm_substream *substream,
++			    struct snd_soc_dai *dai)
++{
++	struct abox *abox = snd_soc_dai_get_drvdata(dai);
+ 
++	abox->uaif_users &= ~BIT(substream->stream);
+ 	return 0;
+ }
+ 
+@@ -1323,6 +1341,7 @@ static void abox_dai_shutdown(struct snd_pcm_substream *substream,
+ static const struct snd_soc_dai_ops abox_dai_ops = {
+ 	.set_fmt	= abox_dai_set_fmt,
+ 	.hw_params	= abox_dai_hw_params,
++	.hw_free	= abox_dai_hw_free,
+ 	.prepare	= abox_dai_prepare,
+ 	.shutdown	= abox_dai_shutdown,
+ };
