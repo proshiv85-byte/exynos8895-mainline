@@ -102,6 +102,20 @@ PRODUCT_COPY_FILES += \
     $(call find-copy-subdir-files,*,$(DEVICE_PATH)/prebuilt/tee,$(TARGET_COPY_OUT_VENDOR)) \
     frameworks/native/data/etc/android.hardware.fingerprint.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.fingerprint.xml
 
+# ---- GNSS (gnss/): Samsung's gpsd and HAL library (prebuilt,
+# android/aosp/get-gnss.sh) behind AOSP's HIDL service
+PRODUCT_PACKAGES += \
+    android.hardware.gnss@1.0-service \
+    android.hardware.gnss@1.0-impl \
+    android.frameworks.sensorservice@1.0.vendor \
+    libwrappergps \
+    libhardware_gpsdwl
+PRODUCT_COPY_FILES += \
+    $(DEVICE_PATH)/gnss/gnss-exynos8895.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/gnss-exynos8895.rc \
+    $(DEVICE_PATH)/gnss/gps.xml:$(TARGET_COPY_OUT_VENDOR)/etc/gps.xml \
+    $(call find-copy-subdir-files,*,$(DEVICE_PATH)/prebuilt/gnss,$(TARGET_COPY_OUT_VENDOR)) \
+    frameworks/native/data/etc/android.hardware.location.gps.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.location.gps.xml
+
 # ---- vibration motor (vibrator/): AOSP's example service moves nothing
 PRODUCT_PACKAGES += \
     android.hardware.vibrator-service.exynos8895

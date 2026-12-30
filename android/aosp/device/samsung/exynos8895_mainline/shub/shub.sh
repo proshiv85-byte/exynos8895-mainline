@@ -29,6 +29,8 @@ if ! mountpoint -q $R/dev; then
 	cp -a /dev/null /dev/zero /dev/urandom /dev/random /dev/ttyBCM \
 		/dev/bbd_sensor /dev/bbd_control /dev/bbd_patch $R/dev/
 fi
+# where lhd and gpsd meet (gnss/)
+mountpoint -q $R/data/vendor/gps || mount -o bind /data/vendor/gps $R/data/vendor/gps
 mountpoint -q $R/shub || mount -o bind "$(readlink -f $DEV)" $R/shub
 
 while :; do

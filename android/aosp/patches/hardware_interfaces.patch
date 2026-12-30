@@ -1,5 +1,6 @@
 Exynos 8895 phones: the audio HAL switches the card's output between speaker, earpiece and
-headphones; minradio without the sanitizers of its example (used by radio/).
+headphones; minradio without the sanitizers of its example (used by radio/); room for the callback
+Broadcom's GNSS library has beyond gps.h.
 
 diff --git a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
 index ac0d302..c79d3ea 100644
@@ -40,6 +41,27 @@ index ac0d302..c79d3ea 100644
      if (!devices.empty()) {
          auto streamDataProcessor = getContext().getStreamDataProcessor().lock();
          if (streamDataProcessor != nullptr) {
+diff --git a/gnss/1.0/default/Gnss.cpp b/gnss/1.0/default/Gnss.cpp
+index 7d1cacf..98b7aaf 100644
+--- a/gnss/1.0/default/Gnss.cpp
++++ b/gnss/1.0/default/Gnss.cpp
+@@ -421,7 +421,15 @@ Return<bool> Gnss::setCallback(const sp<IGnssCallback>& callback)  {
+         setSystemInfoCb(&info);
+     }
+ 
+-    return (mGnssIface->init(&sGnssCb) == 0);
++    // Exynos 8895: Broadcom's library has one more callback than gps.h, for a
++    // rough position from the network. It takes a null for "not there", but has
++    // to find it behind the struct; it keeps the pointer.
++    static struct {
++        GpsCallbacks cb;
++        void* requestLocationCb;
++    } callbacks = {sGnssCb, nullptr};
++
++    return (mGnssIface->init(&callbacks.cb) == 0);
+ }
+ 
+ Return<bool> Gnss::start()  {
 diff --git a/radio/aidl/minradio/libminradio/Android.bp b/radio/aidl/minradio/libminradio/Android.bp
 index 169df5e..9bc42cf 100644
 --- a/radio/aidl/minradio/libminradio/Android.bp

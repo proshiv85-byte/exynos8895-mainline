@@ -1,6 +1,6 @@
 <!-- Exynos 8895 phones on the mainline kernel. The AIDL HALs bring their own
-     VINTF fragments; here are only Samsung's secure world services (tee/),
-     prebuilt or HIDL. -->
+     VINTF fragments; here are only the ones around Samsung's binaries, prebuilt
+     or HIDL: the secure world services (tee/) and GNSS (gnss/). -->
 <manifest version="8.0" type="device" target-level="202504">
     <hal format="hidl">
         <name>android.hardware.gatekeeper</name>
@@ -11,6 +11,11 @@
         <name>android.hardware.keymaster</name>
         <transport>hwbinder</transport>
         <fqname>@3.0::IKeymasterDevice/default</fqname>
+    </hal>
+    <hal format="hidl">
+        <name>android.hardware.gnss</name>
+        <transport>hwbinder</transport>
+        <fqname>@1.0::IGnss/default</fqname>
     </hal>
     <hal format="aidl">
         <name>android.hardware.biometrics.fingerprint</name>

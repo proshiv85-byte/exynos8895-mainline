@@ -74,6 +74,6 @@ reports normal, left-up, right-up and bottom-up the right way round.
   transport sync are Broadcom's protocol: reverse engineering).
 - Not tested on the S8 and Note 8 (the Note 8 needs its own patch file and
   device tree values).
-- GNSS itself (lhd's location part) is unused.
+- GNSS, the chip's other half, runs in the AOSP build only: [gnss.md](gnss.md).
 - The magnetometer is not calibrated (hard-iron offsets; Samsung does that
   in the HAL).

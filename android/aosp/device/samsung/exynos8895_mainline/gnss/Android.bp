@@ -1,0 +1,14 @@
+// stand-ins for two libraries of Samsung's gpsd (android/aosp/get-gnss.sh)
+cc_library_shared {
+    name: "libwrappergps",
+    vendor: true,
+    srcs: ["gpsd-stubs.c"],
+    cflags: ["-Wall", "-Werror", "-Wno-missing-prototypes", "-DWRAPPER"],
+}
+
+cc_library_shared {
+    name: "libhardware_gpsdwl",
+    vendor: true,
+    srcs: ["gpsd-stubs.c"],
+    cflags: ["-Wall", "-Werror", "-Wno-missing-prototypes"],
+}

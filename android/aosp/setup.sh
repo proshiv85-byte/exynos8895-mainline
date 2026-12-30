@@ -44,6 +44,9 @@ mkdir -p "$P/shub" && cp -r out/aosp-shub/root "$P/shub/"
 # secure world services and trustlets (android/aosp/get-tee.sh)
 [ -f out/aosp-tee/vendor/lib64/libcrypt9.so ] || { echo "out/aosp-tee missing (android/aosp/get-tee.sh)" >&2; exit 1; }
 cp -r out/aosp-tee/vendor "$P/tee"
+# gpsd (android/aosp/get-gnss.sh)
+[ -f out/aosp-gnss/vendor/bin/hw/gpsd ] || { echo "out/aosp-gnss missing (android/aosp/get-gnss.sh)" >&2; exit 1; }
+cp -r out/aosp-gnss/vendor "$P/gnss"
 cp out/android-gfx/stage/lib64/libgallium_dri.so "$P/mesa/"
 cp out/android-gfx/stage/lib64/egl/*.so "$P/mesa/egl/"
 # libcamera and its HAL (tools/libcamera/build-android.sh)

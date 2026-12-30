@@ -1,0 +1,16 @@
+# GNSS: the receiver sits on the sensor hub's chip (BCM4773). lhd (shub/shub.sh)
+# passes its data on to Samsung's gpsd, which computes the position; AOSP's
+# HIDL service talks to gpsd through gps.default.so. All three meet in pipes in
+# /data/vendor/gps: setgid, as lhd is root and the others are not.
+on post-fs-data
+    mkdir /data/vendor/gps 0770 gps gps
+    chmod 02770 /data/vendor/gps
+
+# ends after every use and has to be started again
+service vendor.gpsd /vendor/bin/hw/gpsd -c /vendor/etc/gps.xml
+    class late_start
+    user gps
+    group gps system wakelock
+    capabilities BLOCK_SUSPEND
+    seclabel u:r:su:s0
+    restart_period 1

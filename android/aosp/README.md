@@ -42,6 +42,7 @@ own device tree, [`device/samsung/exynos8895_mainline`](device/samsung/exynos889
 | Modem | works on the S8+: SIM, LTE, mobile data, and calls over VoLTE from the dialer (earpiece, loudspeaker). Outgoing and incoming calls and texts tested on one network. No hold or second call. Without VoLTE there are no calls, and **emergency calls have no sound** |
 | Vibration | own HAL on the PMIC's motor ([`vibrator`](device/samsung/exynos8895_mainline/vibrator)); in the build, not confirmed with a ringing call yet |
 | Fingerprint, screen lock | works on the S8+: enrolment and unlocking, with Samsung's Gatekeeper and Keymaster in the TEE ([`tee`](device/samsung/exynos8895_mainline/tee), [notes](../../notes/fingerprint.md)); not tried on the S8 and Note 8 |
+| GPS | satellites and positions reach apps on the S8+, through Samsung's `gpsd` and HAL library behind AOSP's HIDL service ([`gnss`](device/samsung/exynos8895_mainline/gnss), [notes](../../notes/gnss.md)); how accurate they are is untested. No network assistance, so the first position takes longer; not tried on the S8 and Note 8 |
 | NFC | not yet |
 
 ## Building
@@ -60,9 +61,11 @@ flashed `vendor.img` replaces: collect them first.
    into `out/aosp-firmware`.
 3. `android/aosp/get-tee.sh <rom vendor.img> <rom system.img> <stock libcrypto.so>`:
    Samsung's secure world services and trustlets into `out/aosp-tee`.
-4. `android/gfx/build.sh` (Mesa), `tools/libcamera/build-android.sh` (libcamera),
+4. `android/aosp/get-gnss.sh <rom vendor.img>`: Samsung's GNSS daemon and its HAL
+   library into `out/aosp-gnss`.
+5. `android/gfx/build.sh` (Mesa), `tools/libcamera/build-android.sh` (libcamera),
    `android/aosp/build-kernel.sh` (kernel, modules, the ISP module).
-5. `android/aosp/build.sh <aosp 17 tree> -j8`: copies the device tree and the
+6. `android/aosp/build.sh <aosp 17 tree> -j8`: copies the device tree and the
    prebuilts into the AOSP tree (`setup.sh`, also applies `patches/`), builds,
    and packs `boot-sboot.img`. Full parallelism ran out of memory with 30 GB of RAM.
 
@@ -179,6 +182,7 @@ Things that are not obvious from the device tree:
 - one kernel panic under load (instruction abort on a big core)
 - calls: hold and a second call, emergency calls with sound, calls over the
   older networks
+- GPS: accuracy, and a faster first position (network assistance is off)
 - video is encoded in software: longer 1080p recordings drop frames on a hot
   phone
 - cameras: full resolution photos, phase detection autofocus (the companion
