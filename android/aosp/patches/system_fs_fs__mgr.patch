@@ -1,0 +1,32 @@
+Exynos 8895 phones: /data may be F2FS formatted by a recovery, without project quotas. With a
+first API level above 36 fs_mgr always mounts F2FS with prjquota, which the kernel then refuses.
+
+diff --git a/fs_mgr.cpp b/fs_mgr.cpp
+index adb1d50..39b55c2 100644
+--- a/fs_mgr.cpp
++++ b/fs_mgr.cpp
+@@ -895,6 +895,7 @@ static int __mount(const std::string& source, const std::string& target, const F
+     bool try_f2fs_fallback = false;
+     bool try_f2fs_quota =
+             is_f2fs(entry.fs_type) && GetIntProperty("ro.product.first_api_level", -1) > 36;
++    bool drop_f2fs_quota = false;
+     Timer t;
+ 
+     do {
+@@ -935,7 +936,15 @@ static int __mount(const std::string& source, const std::string& target, const F
+                     opts.c_str());
+         save_errno = errno;
+         if (try_f2fs_gc_allowance) gc_allowance += 10;
+-    } while ((ret && save_errno == EAGAIN && gc_allowance <= 100) ||
++        // Exynos 8895: recoveries format F2FS without the project quota feature,
++        // and the kernel refuses prjquota then. Mount it without quotas.
++        drop_f2fs_quota = ret && save_errno == EINVAL && try_f2fs_quota &&
++                          !try_f2fs_gc_allowance && !try_f2fs_fallback;
++        if (drop_f2fs_quota) {
++            LINFO << target << ": trying without quotas";
++            try_f2fs_quota = false;
++        }
++    } while (drop_f2fs_quota || (ret && save_errno == EAGAIN && gc_allowance <= 100) ||
+              (ret && save_errno == EINVAL && (try_f2fs_gc_allowance || try_f2fs_fallback)));
+     const char* target_missing = "";
+     const char* source_missing = "";

@@ -5,7 +5,9 @@
 /dev/block/by-name/HIDDEN       /metadata    ext4   noatime,nosuid,nodev,discard                      wait,check,formattable,first_stage_mount
 /dev/block/by-name/EFS          /efs         ext4   ro,noload,noatime,nosuid,nodev                    wait
 # /data unencrypted for now (FBE needs KeyMint storage that works across boots)
+# ext4 or F2FS, whichever is there; a blank partition gets the first
 /dev/block/by-name/USERDATA     /data        ext4   noatime,nosuid,nodev,noauto_da_alloc,discard      wait,check,formattable,latemount
+/dev/block/by-name/USERDATA     /data        f2fs   noatime,nosuid,nodev,discard                      wait,check,formattable,latemount
 /dev/block/by-name/MISC         /misc        emmc   defaults                                          defaults
 /devices/platform/soc@0/11500000.mmc/mmc_host*      auto  auto  defaults  voldmanaged=sdcard1:auto
 /devices/platform/soc@0/10c00000.usb/*              auto  auto  defaults  voldmanaged=usb:auto

@@ -93,15 +93,14 @@ Or as one zip for TWRP, for the S8+, the S8 and the Note 8:
     android/aosp/make-twrp-zip.sh $OUT/boot-sboot.img $OUT/system.img $OUT/vendor.img
 
 It checks the model, the partitions and the images before it writes anything,
-and verifies each partition afterwards. It needs a VENDOR partition and an ext4
-`/data`, which it leaves alone. Tested on the S8+ as an update. The zip contains Samsung's
-firmware: don't publish it.
+and verifies each partition afterwards. It needs a VENDOR partition and an ext4 or
+F2FS `/data`, which it leaves alone. Tested on the S8+ as an update. The zip
+contains Samsung's firmware: don't publish it.
 
-`/data` is USERDATA, unencrypted ext4. Coming from another system, or from a
-build without the fingerprint sensor (its keys and screen lock don't work with
-the TEE), format it first (TWRP: Wipe, Format Data). If it was F2FS, change it to ext4 (Wipe,
-Advanced Wipe, Data, Repair or Change File System): the kernel has no F2FS, and
-Android then stays at the boot animation forever. Both erase the phone's data.
+`/data` is USERDATA, unencrypted, ext4 or F2FS (F2FS is tested in an emulator,
+not on a phone yet). Coming from another system, or from a build without the
+fingerprint sensor (its keys and screen lock don't work with the TEE), format it
+first (TWRP: Wipe, Format Data). That erases the phone's data.
 
 ## Root: KernelSU Next
 

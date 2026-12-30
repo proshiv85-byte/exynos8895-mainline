@@ -21,7 +21,8 @@ done
 # AOSP projects we change (drm_hwcomposer's HWC3 needs nothing: the HWC2
 # swapchain fixes in android/gfx/drm-hwcomposer.patch do not apply to it)
 for pp in android/aosp/patches/*.patch; do
-	proj=$(basename "$pp" .patch | sed 's|_|/|g')
+	# _ is a slash in the project's path, __ an underscore
+	proj=$(basename "$pp" .patch | sed 's|__|%|g; s|_|/|g; s|%|_|g')
 	if git -C "$AOSP/$proj" apply --check "$TOP/$pp" 2>/dev/null; then
 		git -C "$AOSP/$proj" apply "$TOP/$pp" && echo "patched $proj"
 	elif git -C "$AOSP/$proj" apply --check -R "$TOP/$pp" 2>/dev/null; then

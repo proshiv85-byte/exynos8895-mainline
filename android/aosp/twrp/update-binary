@@ -5,7 +5,8 @@
 #
 # Checks the phone, the partitions and the images in this zip first, then
 # writes VENDOR, SYSTEM and BOOT and verifies each of them. Does not touch
-# /data, which must be ext4: format it in TWRP when coming from another ROM.
+# /data, which must be ext4 or F2FS: format it in TWRP when coming from another
+# ROM.
 #
 # TWRP's shell may have 32-bit arithmetic: sizes are compared with awk and
 # large partitions are read in MiB units.
@@ -58,23 +59,23 @@ DATA=$(part USERDATA)
 [ -b "$VENDOR" ] || abort "no VENDOR partition: the phone has to be repartitioned for Treble first"
 [ -b "$HIDDEN" ] || abort "no HIDDEN partition: Android needs it for /metadata"
 
-# The kernel has no F2FS and Android mounts /data as ext4 only: with anything
-# else it stays at the boot animation. Compares the magic number at an offset of
+# Android mounts /data as ext4 or F2FS: with anything else (encrypted) it
+# stays at the boot animation. Compares the magic number at an offset of
 # USERDATA (by checksum: not every TWRP's od can print bytes).
 magic() {
 	[ "$(dd if="$DATA" bs=1 skip="$1" count="$2" 2>/dev/null | sha256sum)" = "$(printf "$3" | sha256sum)" ]
 }
 [ -b "$DATA" ] || abort "USERDATA partition not found"
-if ! magic 1080 2 '\123\357'; then
-	fs="not ext4"
-	magic 1024 4 '\020\040\365\362' && fs="F2FS"
-	ui_print "/data is $fs, this ROM needs ext4. In TWRP:"
-	ui_print "  Wipe > Advanced Wipe, tick Data,"
-	ui_print "  Repair or Change File System,"
-	ui_print "  Change File System > EXT4"
+if magic 1080 2 '\123\357'; then
+	ui_print "/data: ext4"
+elif magic 1024 4 '\020\040\365\362'; then
+	ui_print "/data: F2FS"
+else
+	ui_print "/data is neither ext4 nor F2FS. In TWRP:"
+	ui_print "  Wipe > Format Data"
 	ui_print "It erases the phone's data and internal"
 	ui_print "storage: copy this zip to an SD card first."
-	abort "/data has to be ext4"
+	abort "/data has to be ext4 or F2FS"
 fi
 
 # SHA256SUMS: <file> <sum in the zip> <sum on the partition> <size on the partition>

@@ -7,3 +7,9 @@ CONFIG_CMDLINE="console=tty0 loglevel=7 panic=10 pstore.compress=none clk_ignore
 # fs-verity: APK and APEX integrity (apexd, installd)
 CONFIG_FS_VERITY=y
 CONFIG_FS_VERITY_BUILTIN_SIGNATURES=y
+# /data may be F2FS, as other ROMs and TWRP format it: security labels, quotas
+# (Android mounts it with them) and case folding, which its features may ask for
+CONFIG_F2FS_FS=y
+CONFIG_F2FS_FS_SECURITY=y
+CONFIG_QFMT_V2=y
+CONFIG_UNICODE=y
