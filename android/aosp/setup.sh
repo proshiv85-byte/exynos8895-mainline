@@ -41,6 +41,9 @@ cp -r out/aosp-firmware/. "$P/firmware/"
 # sensor hub daemon (android/aosp/get-shub.sh)
 [ -f out/aosp-shub/root/vendor/bin/lhd ] || { echo "out/aosp-shub missing (android/aosp/get-shub.sh)" >&2; exit 1; }
 mkdir -p "$P/shub" && cp -r out/aosp-shub/root "$P/shub/"
+# secure world services and trustlets (android/aosp/get-tee.sh)
+[ -f out/aosp-tee/vendor/lib64/libcrypt9.so ] || { echo "out/aosp-tee missing (android/aosp/get-tee.sh)" >&2; exit 1; }
+cp -r out/aosp-tee/vendor "$P/tee"
 cp out/android-gfx/stage/lib64/libgallium_dri.so "$P/mesa/"
 cp out/android-gfx/stage/lib64/egl/*.so "$P/mesa/egl/"
 # libcamera and its HAL (tools/libcamera/build-android.sh)
@@ -63,9 +66,9 @@ rsync -a --include='*/' --include='*.py' --exclude='*' --exclude=/test --prune-e
   find . -name '*.pyc' -not -path '*/__pycache__/*' | sort | zip -q -0 -X -@ "$R/python.zip" )
 rm -rf "$PYLIB"
 
-# the modules in modules.load, the ISP (init loads it on its own) and
-# everything they depend on
-need="$(cat "$DEV/modules.load") isp8895.ko"
+# the modules in modules.load, the ISP and the secure world's (init loads those
+# on its own) and everything they depend on
+need="$(cat "$DEV/modules.load") isp8895.ko exynos-srpmb.ko vfsspi-secure.ko"
 while :; do
 	more=$need
 	for m in $need; do

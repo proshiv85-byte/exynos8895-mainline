@@ -1,7 +1,7 @@
 From 1c5f65cb00fc5f7a5d2c10b2d0c37627fd5b13df Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Sun, 27 Dec 2026 21:56:59 +0000
-Subject: [PATCH 159/169] PM / devfreq: exynos-bus: don't drop to the lowest
+Subject: [PATCH 159/174] PM / devfreq: exynos-bus: don't drop to the lowest
  rate while probing
 
 A bus that only follows interconnect requests uses the powersave governor,

@@ -1,7 +1,7 @@
 From e88d411768170b2bc00b30504fe79fc56cfed9ba Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Tue, 15 Dec 2026 21:28:33 +0000
-Subject: [PATCH 153/169] Input: s6sy761 - retry enabling the touch functions
+Subject: [PATCH 153/174] Input: s6sy761 - retry enabling the touch functions
 
 On one boot of a Galaxy S8 the controller reported boot complete and a
 running application, then didn't acknowledge the next write, the one to

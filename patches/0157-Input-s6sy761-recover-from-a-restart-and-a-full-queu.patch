@@ -1,7 +1,7 @@
 From 34e4c94c30a6a716ba4c0446725a9c2ac6529e8b Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Thu, 24 Dec 2026 13:06:14 +0000
-Subject: [PATCH 157/169] Input: s6sy761 - recover from a restart and a full
+Subject: [PATCH 157/174] Input: s6sy761 - recover from a restart and a full
  queue, one frame per report
 
 The controller's status events were ignored:

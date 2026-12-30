@@ -40,8 +40,9 @@ own device tree, [`device/samsung/exynos8895_mainline`](device/samsung/exynos889
 | Charging, USB (adb) | works; Android's suspend drops the USB connection (no VBUS wakelock): `settings put global stay_on_while_plugged_in 7` |
 | Cameras | rear (12 MP sensor, binned to 2016x1512) and front (1632x1224) at 30 fps through the hardware ISP, autofocus, tap to focus; video 1080p (rear) and 720p (front) with sound, 15 fps in the dark with the front camera |
 | Modem | works on the S8+: SIM, LTE, mobile data, and calls over VoLTE from the dialer (earpiece, loudspeaker). Outgoing and incoming calls and texts tested on one network. No hold or second call. Without VoLTE there are no calls, and **emergency calls have no sound** |
-| Vibration | own HAL on the PMIC's motor ([`vibrator`](device/samsung/exynos8895_mainline/vibrator)); the service was tried on its own, not in a full build yet |
-| NFC, fingerprint | not yet |
+| Vibration | own HAL on the PMIC's motor ([`vibrator`](device/samsung/exynos8895_mainline/vibrator)); in the build, not confirmed with a ringing call yet |
+| Fingerprint, screen lock | works on the S8+: enrolment and unlocking, with Samsung's Gatekeeper and Keymaster in the TEE ([`tee`](device/samsung/exynos8895_mainline/tee), [notes](../../notes/fingerprint.md)); not tried on the S8 and Note 8 |
+| NFC | not yet |
 
 ## Building
 
@@ -57,9 +58,11 @@ flashed `vendor.img` replaces: collect them first.
 2. `android/aosp/get-shub.sh <rom vendor.img> <rom system.img> <samsung kernel source>`:
    `lhd` and the libraries it runs on into `out/aosp-shub/root`, the hub patch
    into `out/aosp-firmware`.
-3. `android/gfx/build.sh` (Mesa), `tools/libcamera/build-android.sh` (libcamera),
+3. `android/aosp/get-tee.sh <rom vendor.img> <rom system.img> <stock libcrypto.so>`:
+   Samsung's secure world services and trustlets into `out/aosp-tee`.
+4. `android/gfx/build.sh` (Mesa), `tools/libcamera/build-android.sh` (libcamera),
    `android/aosp/build-kernel.sh` (kernel, modules, the ISP module).
-4. `android/aosp/build.sh <aosp 17 tree> -j8`: copies the device tree and the
+5. `android/aosp/build.sh <aosp 17 tree> -j8`: copies the device tree and the
    prebuilts into the AOSP tree (`setup.sh`, also applies `patches/`), builds,
    and packs `boot-sboot.img`. Full parallelism ran out of memory with 30 GB of RAM.
 
@@ -91,8 +94,9 @@ and verifies each partition afterwards. It needs a VENDOR partition and an ext4
 `/data`, which it leaves alone. Tested on the S8+ as an update. The zip contains Samsung's
 firmware: don't publish it.
 
-`/data` is USERDATA, unencrypted ext4. Coming from another system, format it
-first (TWRP: Wipe, Format Data). If it was F2FS, change it to ext4 (Wipe,
+`/data` is USERDATA, unencrypted ext4. Coming from another system, or from a
+build without the fingerprint sensor (its keys and screen lock don't work with
+the TEE), format it first (TWRP: Wipe, Format Data). If it was F2FS, change it to ext4 (Wipe,
 Advanced Wipe, Data, Repair or Change File System): the kernel has no F2FS, and
 Android then stays at the boot animation forever. Both erase the phone's data.
 

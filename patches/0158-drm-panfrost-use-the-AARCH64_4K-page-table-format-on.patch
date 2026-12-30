@@ -1,7 +1,7 @@
 From 87458aecedb1e9dfa3050eb1b64cee71fe45d0de Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Fri, 25 Dec 2026 17:44:46 +0000
-Subject: [PATCH 158/169] drm/panfrost: use the AARCH64_4K page table format on
+Subject: [PATCH 158/174] drm/panfrost: use the AARCH64_4K page table format on
  Exynos8895
 
 The Mali-G71 of the Exynos8895 is not coherent with the CPUs. With the Mali

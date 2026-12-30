@@ -53,11 +53,13 @@ WPA_SUPPLICANT_VERSION := VER_0_8_X
 BOARD_WPA_SUPPLICANT_DRIVER := NL80211
 BOARD_HOSTAPD_DRIVER := NL80211
 
-# lhd and its bionic libraries (vendor/shub/root) are copied, not built
+# lhd and its bionic libraries (vendor/shub/root) and the secure world services
+# (tee/) are copied, not built
 BUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES := true
 
 # VINTF
 DEVICE_MANIFEST_FILE := $(DEVICE_PATH)/manifest.xml
+DEVICE_FRAMEWORK_COMPATIBILITY_MATRIX_FILE += $(DEVICE_PATH)/tee/framework_matrix.xml
 
 # SELinux: permissive (androidboot.selinux on the kernel command line) for now
 BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/vendor

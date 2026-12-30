@@ -1,7 +1,7 @@
 From 4968b476f59a3832d65300e4f91b82766cd91418 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Mon, 21 Dec 2026 19:48:41 +0000
-Subject: [PATCH 163/169] scsi: ufs: exynos: exynos8895: idle the link between
+Subject: [PATCH 163/174] scsi: ufs: exynos: exynos8895: idle the link between
  requests
 
 Samsung's driver puts the link into hibern8 and stops the controller's

@@ -1,0 +1,28 @@
+# Secure world (Trustonic TEE, started by S-Boot): the driver, its daemon, and on
+# top Samsung's Keymaster, Gatekeeper and fingerprint HAL. keystore asks for the
+# Keymaster right after /data is mounted, so the daemon runs from post-fs on.
+on post-fs
+    exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -a -d /vendor/lib/modules exynos-srpmb vfsspi-secure
+    mkdir /metadata/vendor 0755 root root
+    mkdir /metadata/vendor/tee 0770 root system
+    exec u:r:su:s0 root root -- /vendor/bin/tee.sh
+    start vendor.mobicore
+
+on post-fs-data
+    mkdir /data/vendor/mcRegistry 0775 system system
+    mkdir /data/vendor/biometrics 0770 system system
+
+service vendor.mobicore /vendor/bin/mcDriverDaemon \
+        -r /vendor/app/mcRegistry/FFFFFFFF000000000000000000000001.drbin \
+        -r /vendor/app/mcRegistry/ffffffffd0000000000000000000000a.tlbin \
+        -r /vendor/app/mcRegistry/ffffffffd00000000000000000000016.tlbin
+    setenv MC_AUTH_TOKEN_PATH /efs
+    user system
+    group system
+    seclabel u:r:su:s0
+    disabled
+
+service vendor.fingerprint /vendor/bin/hw/android.hardware.biometrics.fingerprint-service.samsung
+    class late_start
+    user system
+    group system input uhid

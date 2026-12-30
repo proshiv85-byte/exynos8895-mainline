@@ -1,7 +1,7 @@
 From 1d5b08d11fbc08d104cf5a7ff8fe43d2d64c159f Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Thu, 24 Dec 2026 13:28:51 +0000
-Subject: [PATCH 169/169] misc: samsung-shannon: mark long file system messages
+Subject: [PATCH 169/174] misc: samsung-shannon: mark long file system messages
  as multi-frame
 
 A message longer than one transmit buffer is cut into several frames.

@@ -133,6 +133,7 @@ ui_print " "
 ui_print "Done."
 ui_print "Coming from another ROM? Before rebooting:"
 ui_print "  Wipe > Format Data (erases the phone)"
-ui_print "Updating this ROM? Just reboot."
+ui_print "The same before the first build with the"
+ui_print "fingerprint sensor. Otherwise just reboot."
 ui_print " "
 exit 0

@@ -76,11 +76,31 @@ PRODUCT_COPY_FILES += \
 PRODUCT_PACKAGES += \
     android.hardware.health-service.example \
     android.hardware.power-service.example \
-    android.hardware.security.keymint-service \
-    com.android.hardware.gatekeeper.nonsecure \
     android.hardware.usb-service.example \
     android.hardware.usb.gadget-service.example \
     android.hardware.lights-service.example
+
+# ---- secure world (tee/): the TEE's daemon, Samsung's Keymaster, Gatekeeper and
+# fingerprint HAL (prebuilt, android/aosp/get-tee.sh) behind AOSP's HIDL
+# services; keystore2 and gatekeeperd still speak HIDL, but need hwservicemanager
+PRODUCT_HIDL_ENABLED := true
+PRODUCT_PACKAGES += \
+    hwservicemanager \
+    android.hardware.keymaster@3.0-service \
+    android.hardware.keymaster@3.0-impl \
+    android.hardware.gatekeeper@1.0-service \
+    android.hardware.gatekeeper@1.0-impl \
+    android.hardware.biometrics.fingerprint-V4-ndk.vendor \
+    android.hardware.biometrics.common-V4-ndk.vendor \
+    android.hardware.biometrics.common.util.vendor \
+    libbinder.vendor
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.hardware.keystore=mdfpp
+PRODUCT_COPY_FILES += \
+    $(DEVICE_PATH)/tee/tee.sh:$(TARGET_COPY_OUT_VENDOR)/bin/tee.sh \
+    $(DEVICE_PATH)/tee/tee-exynos8895.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/tee-exynos8895.rc \
+    $(call find-copy-subdir-files,*,$(DEVICE_PATH)/prebuilt/tee,$(TARGET_COPY_OUT_VENDOR)) \
+    frameworks/native/data/etc/android.hardware.fingerprint.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.fingerprint.xml
 
 # ---- vibration motor (vibrator/): AOSP's example service moves nothing
 PRODUCT_PACKAGES += \

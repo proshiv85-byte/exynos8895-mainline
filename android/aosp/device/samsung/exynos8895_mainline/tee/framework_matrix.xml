@@ -1,0 +1,21 @@
+<!-- Samsung's Keymaster and Gatekeeper speak HIDL, which the framework's own
+     matrices no longer list. The level is the one of manifest.xml: without it
+     the build calls both deprecated and stops. -->
+<compatibility-matrix version="8.0" type="framework" level="202504">
+    <hal format="hidl" optional="true">
+        <name>android.hardware.gatekeeper</name>
+        <version>1.0</version>
+        <interface>
+            <name>IGatekeeper</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+    <hal format="hidl" optional="true">
+        <name>android.hardware.keymaster</name>
+        <version>3.0</version>
+        <interface>
+            <name>IKeymasterDevice</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+</compatibility-matrix>

@@ -1,0 +1,112 @@
+From eaefd211274884886521c6b465bc48a9d16534c9 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Wed, 30 Dec 2026 11:15:15 +0200
+Subject: [PATCH 174/174] arm64: dts: exynos8895-dream: add the secure OS and
+ the fingerprint sensor
+
+Add the interrupts of the secure OS and of its RPMB requests, and the
+supply, clocks and interrupt of the fingerprint sensor. The Note 8 has its
+supply switch on another pin and the sensor upside down.
+
+Tested on a Galaxy S8+ only.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ .../dts/exynos/exynos8895-dream-common.dtsi   | 46 +++++++++++++++++++
+ .../boot/dts/exynos/exynos8895-greatlte.dts   | 15 ++++++
+ 2 files changed, 61 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+index 6c8e58016..48bb57e7a 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+@@ -61,6 +61,38 @@ memory@80000000 {
+ 		      <0x0 0x0 0x0>;
+ 	};
+ 
++	/*
++	 * The SPI controller of the fingerprint sensor (USI00) belongs to the
++	 * secure world. Its clock comes straight from the oscillator: the
++	 * trustlet expects 26 MHz.
++	 */
++	fingerprint: fingerprint {
++		compatible = "samsung,dream-secure-fingerprint";
++		clocks = <&cmu_peric0 CLK_GOUT_PERIC0_USI00_I_PCLK>,
++			 <&cmu_peric0 CLK_GOUT_PERIC0_USI00_I_SCLK_USI>,
++			 <&cmu_peric0 CLK_GOUT_PERIC0_SYSREG_PERIC0_PCLK>;
++		clock-names = "pclk", "sclk", "sysreg";
++		assigned-clocks = <&cmu_peric0 CLK_MOUT_PERIC0_USI00_USER>;
++		assigned-clock-parents = <&oscclk>;
++		drdy-gpios = <&gpa1 3 GPIO_ACTIVE_HIGH>;
++		enable-gpios = <&gpj1 6 GPIO_ACTIVE_HIGH>;
++		pinctrl-0 = <&spi2_bus &btp_irq &btp_ldo>;
++		pinctrl-names = "default";
++		wakeup-source;
++	};
++
++	/* Trustonic Kinibi in the secure world */
++	tee {
++		compatible = "samsung,exynos-tee";
++		interrupts = <GIC_SPI 233 IRQ_TYPE_EDGE_RISING>;
++	};
++
++	/* interrupt of the secure OS for its RPMB requests */
++	srpmb {
++		compatible = "samsung,ufs-srpmb";
++		interrupts = <GIC_SPI 69 IRQ_TYPE_EDGE_RISING>;
++	};
++
+ 	reserved-memory {
+ 		#address-cells = <2>;
+ 		#size-cells = <1>;
+@@ -854,6 +886,13 @@ wifi@0,0 {
+ };
+ 
+ &pinctrl_alive {
++	btp_irq: btp-irq-pins {
++		samsung,pins = "gpa1-3";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
++		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV4>;
++	};
++
+ 	sd2_cd: sd2-cd-pins {
+ 		samsung,pins = "gpa1-5";
+ 		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+@@ -1301,6 +1340,13 @@ usb_orientation: usb-orientation-pins {
+ };
+ 
+ &pinctrl_fsys1 {
++	btp_ldo: btp-ldo-pins {
++		samsung,pins = "gpj1-6";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
++		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
++	};
++
+ 	pcie0_clkreq: pcie0-clkreq-pins {
+ 		samsung,pins = "gpj1-0";
+ 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-greatlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-greatlte.dts
+index d0ff1d028..79564e855 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-greatlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-greatlte.dts
+@@ -120,3 +120,18 @@ &shub {
+ 		0x82 0xd4 0x36 0xef 0x55 0x28 0x1c 0x01 0xe8 0xf4 0x68
+ 		0x57 0x79 0xba 0xfe 0xd3 0x85 0x0a 0x4d 0x95>;
+ };
++
++&fingerprint {
++	enable-gpios = <&gpe1 0 GPIO_ACTIVE_HIGH>;
++	pinctrl-0 = <&spi2_bus &btp_irq &great_btp_ldo>;
++	rotation = <180>;
++};
++
++&pinctrl_peric1 {
++	great_btp_ldo: great-btp-ldo-pins {
++		samsung,pins = "gpe1-0";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
++		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
++	};
++};

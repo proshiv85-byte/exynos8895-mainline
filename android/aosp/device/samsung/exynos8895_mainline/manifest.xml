@@ -1,4 +1,20 @@
 <!-- Exynos 8895 phones on the mainline kernel. The AIDL HALs bring their own
-     VINTF fragments; nothing hardware-specific is declared here. -->
+     VINTF fragments; here are only Samsung's secure world services (tee/),
+     prebuilt or HIDL. -->
 <manifest version="8.0" type="device" target-level="202504">
+    <hal format="hidl">
+        <name>android.hardware.gatekeeper</name>
+        <transport>hwbinder</transport>
+        <fqname>@1.0::IGatekeeper/default</fqname>
+    </hal>
+    <hal format="hidl">
+        <name>android.hardware.keymaster</name>
+        <transport>hwbinder</transport>
+        <fqname>@3.0::IKeymasterDevice/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>android.hardware.biometrics.fingerprint</name>
+        <version>4</version>
+        <fqname>IFingerprint/default</fqname>
+    </hal>
 </manifest>

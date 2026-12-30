@@ -1,0 +1,336 @@
+From 31dc6da3e610d55098c10db17d5e7f6fe5807c60 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Wed, 30 Dec 2026 11:15:15 +0200
+Subject: [PATCH 172/174] misc: trustonic: add an RPMB relay for the secure OS
+
+The secure OS keeps the installed versions of its trustlets in the RPMB
+unit of the UFS chip, but has no UFS driver: it asks the kernel to pass its
+frames on. Without that it refuses every trustlet with a version above 0,
+the fingerprint sensor's among them.
+
+Writes are refused unless the module parameter "writable" is set.
+Gatekeeper, Keymaster and the fingerprint sensor work without them.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/misc/trustonic/Kconfig        |   9 +
+ drivers/misc/trustonic/Makefile       |   2 +
+ drivers/misc/trustonic/exynos-srpmb.c | 282 ++++++++++++++++++++++++++
+ 3 files changed, 293 insertions(+)
+ create mode 100644 drivers/misc/trustonic/exynos-srpmb.c
+
+diff --git a/drivers/misc/trustonic/Kconfig b/drivers/misc/trustonic/Kconfig
+index c10fff83b..97c2f1fae 100644
+--- a/drivers/misc/trustonic/Kconfig
++++ b/drivers/misc/trustonic/Kconfig
+@@ -10,3 +10,12 @@ config TRUSTONIC_KINIBI
+ 	  /dev/mobicore and /dev/mobicore-user for the vendor's daemon and
+ 	  client library, which load the trustlets, e.g. the one behind the
+ 	  fingerprint sensor.
++
++config EXYNOS_SRPMB
++	tristate "RPMB relay for the secure OS"
++	depends on TRUSTONIC_KINIBI && RPMB && SCSI_UFSHCD
++	help
++	  The secure OS of the Exynos 8895 phones keeps the installed versions
++	  of its trustlets in the RPMB unit of the UFS chip and needs the
++	  kernel to pass its requests on. Without this it only starts
++	  trustlets of version 0, so no fingerprint sensor.
+diff --git a/drivers/misc/trustonic/Makefile b/drivers/misc/trustonic/Makefile
+index cc9834e51..3dae690ab 100644
+--- a/drivers/misc/trustonic/Makefile
++++ b/drivers/misc/trustonic/Makefile
+@@ -7,3 +7,5 @@ mcDrvModule-y := admin.o client.o clientlib.o fastcall.o iwp.o logging.o \
+ 		 user.o
+ 
+ ccflags-y += -I$(src)
++
++obj-$(CONFIG_EXYNOS_SRPMB) += exynos-srpmb.o
+diff --git a/drivers/misc/trustonic/exynos-srpmb.c b/drivers/misc/trustonic/exynos-srpmb.c
+new file mode 100644
+index 000000000..3f36afc0d
+--- /dev/null
++++ b/drivers/misc/trustonic/exynos-srpmb.c
+@@ -0,0 +1,282 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * RPMB relay for the secure OS of the Exynos 8895 phones
++ *
++ * The secure OS keeps the installed versions of its trustlets in the RPMB unit
++ * of the UFS chip. It has no UFS driver: it puts signed RPMB frames in a
++ * shared buffer and raises an interrupt, and the frames are passed on from
++ * here. Without the relay it refuses every trustlet with a version above 0.
++ *
++ * Request layout and status codes from Samsung's drivers/scsi/scsi_srpmb.c,
++ * Copyright (C) 2016 Samsung Electronics Co., Ltd.
++ */
++#include <linux/arm-smccc.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/irq.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/rpmb.h>
++#include <linux/slab.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++
++#define SMC_SRPMB_WSM		0x82003811
++
++/* request types of the secure OS */
++#define SRPMB_GET_COUNTER	1
++#define SRPMB_WRITE_DATA	2
++#define SRPMB_READ_DATA		3
++
++/* answers in the status word */
++#define SRPMB_PASS		0xbaba
++#define SRPMB_COUNTER_LEN	0x601
++#define SRPMB_COUNTER_ERR	0x602
++#define SRPMB_WRITE_LEN		0x604
++#define SRPMB_WRITE_ERR		0x605
++#define SRPMB_READ_LEN		0x608
++#define SRPMB_READ_ERR		0x609
++
++#define SRPMB_MAX_FRAMES	64
++
++struct srpmb_req {
++	u32 cmd;
++	u32 status;
++	u32 type;
++	u32 data_len;
++	u32 inlen;
++	u32 outlen;
++	u8 data[];
++};
++
++#define SRPMB_BUF_SIZE	(sizeof(struct srpmb_req) + \
++			 SRPMB_MAX_FRAMES * sizeof(struct rpmb_frame))
++
++struct srpmb {
++	struct device *dev;
++	struct rpmb_dev *rdev;
++	struct srpmb_req *req;
++	dma_addr_t dma;
++	struct work_struct work;
++};
++
++static bool writable;
++module_param(writable, bool, 0644);
++MODULE_PARM_DESC(writable, "pass on the secure OS's writes to the RPMB (default: no)");
++
++/* Pass one request on; the frames come from and go back to the shared buffer */
++static u32 srpmb_handle(struct srpmb *s, u32 type, u32 len)
++{
++	const u32 frame = sizeof(struct rpmb_frame);
++	u32 bad_len, failed, out, in;
++	struct rpmb_frame *req;
++	u16 op, want, result;
++	u8 *resp;
++	int ret;
++
++	switch (type) {
++	case SRPMB_GET_COUNTER:
++		bad_len = SRPMB_COUNTER_LEN;
++		failed = SRPMB_COUNTER_ERR;
++		want = RPMB_GET_WRITE_COUNTER;
++		out = frame;
++		in = frame;
++		if (len != frame)
++			return bad_len;
++		break;
++	case SRPMB_WRITE_DATA:
++		bad_len = SRPMB_WRITE_LEN;
++		failed = SRPMB_WRITE_ERR;
++		want = RPMB_WRITE_DATA;
++		out = len;
++		in = frame;
++		break;
++	case SRPMB_READ_DATA:
++		bad_len = SRPMB_READ_LEN;
++		failed = SRPMB_READ_ERR;
++		want = RPMB_READ_DATA;
++		out = frame;
++		in = len;
++		break;
++	default:
++		dev_err(s->dev, "unknown request type %u\n", type);
++		return SRPMB_READ_ERR;
++	}
++
++	if (!len || len % frame || len > SRPMB_MAX_FRAMES * frame)
++		return bad_len;
++
++	/* the block layer can't take the uncached shared buffer */
++	req = kmemdup(s->req->data, out, GFP_KERNEL);
++	resp = kzalloc(in, GFP_KERNEL);
++	if (!req || !resp) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	op = be16_to_cpu(req->req_resp);
++	dev_dbg(s->dev, "type %u op %u addr %u blocks %u len %u\n", type, op,
++		be16_to_cpu(req->addr), be16_to_cpu(req->block_count), len);
++
++	/* never anything else, above all not the one-time key programming */
++	if (op != want) {
++		dev_err(s->dev, "type %u with RPMB operation %u refused\n",
++			type, op);
++		ret = -EPERM;
++		goto out;
++	}
++
++	if (type == SRPMB_WRITE_DATA && !writable) {
++		dev_warn(s->dev, "write of %u blocks at %u refused (read-only)\n",
++			 be16_to_cpu(req->block_count), be16_to_cpu(req->addr));
++		ret = -EROFS;
++		goto out;
++	}
++
++	ret = rpmb_route_frames(s->rdev, (u8 *)req, out, resp, in);
++	if (ret) {
++		dev_err(s->dev, "type %u failed: %d\n", type, ret);
++		goto out;
++	}
++
++	memset(s->req->data, 0, len);
++	memcpy(s->req->data, resp, in);
++	result = be16_to_cpu(((struct rpmb_frame *)resp)->result);
++	dev_dbg(s->dev, "result %#x\n", result);
++	if (type == SRPMB_WRITE_DATA && result) {
++		dev_err(s->dev, "write result %#x\n", result);
++		kfree(resp);
++		kfree(req);
++		return result;
++	}
++out:
++	kfree(resp);
++	kfree(req);
++	return ret ? failed : SRPMB_PASS;
++}
++
++static void srpmb_work(struct work_struct *work)
++{
++	struct srpmb *s = container_of(work, struct srpmb, work);
++	u32 status;
++
++	/* read type and length once: the secure world can change them */
++	status = srpmb_handle(s, READ_ONCE(s->req->type),
++			      READ_ONCE(s->req->data_len));
++
++	/* the secure OS polls the status: the data must be there first */
++	dma_wmb();
++	WRITE_ONCE(s->req->status, status);
++}
++
++static irqreturn_t srpmb_irq(int irq, void *data)
++{
++	struct srpmb *s = data;
++
++	queue_work(system_highpri_wq, &s->work);
++
++	return IRQ_HANDLED;
++}
++
++static int srpmb_match(struct device *dev, const void *data)
++{
++	return to_rpmb_dev(dev)->descr.type == RPMB_TYPE_UFS;
++}
++
++static void srpmb_put_rpmb(void *data)
++{
++	rpmb_dev_put(data);
++}
++
++static int srpmb_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct arm_smccc_res res;
++	struct irq_data *irqd;
++	struct srpmb *s;
++	int irq, ret;
++
++	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++
++	s->dev = dev;
++	INIT_WORK(&s->work, srpmb_work);
++	platform_set_drvdata(pdev, s);
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	irqd = irq_get_irq_data(irq);
++	if (!irqd)
++		return -EINVAL;
++
++	/* the first one is region 0, the only one in UFS 2.1 */
++	s->rdev = rpmb_dev_find_device(NULL, NULL, srpmb_match);
++	if (!s->rdev)
++		return dev_err_probe(dev, -EPROBE_DEFER, "no UFS RPMB yet\n");
++
++	ret = devm_add_action_or_reset(dev, srpmb_put_rpmb, s->rdev);
++	if (ret)
++		return ret;
++
++	s->req = dmam_alloc_coherent(dev, SRPMB_BUF_SIZE, &s->dma, GFP_KERNEL);
++	if (!s->req)
++		return -ENOMEM;
++
++	ret = devm_request_irq(dev, irq, srpmb_irq, 0, "srpmb", s);
++	if (ret)
++		return ret;
++
++	arm_smccc_smc(SMC_SRPMB_WSM, s->dma, irqd_to_hwirq(irqd), 0, 0, 0, 0, 0,
++		      &res);
++	if (res.a0)
++		return dev_err_probe(dev, -EIO,
++				     "secure world refused the buffer: %#lx\n",
++				     res.a0);
++
++	dev_info(dev, "RPMB relay for the secure OS, %s\n",
++		 writable ? "read-write" : "read-only");
++
++	return 0;
++}
++
++static int srpmb_suspend(struct device *dev)
++{
++	struct srpmb *s = dev_get_drvdata(dev);
++
++	flush_work(&s->work);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(srpmb_pm_ops, srpmb_suspend, NULL);
++
++static const struct of_device_id srpmb_of_match[] = {
++	{ .compatible = "samsung,ufs-srpmb" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, srpmb_of_match);
++
++static struct platform_driver srpmb_driver = {
++	.probe = srpmb_probe,
++	.driver = {
++		.name = "exynos-srpmb",
++		.of_match_table = srpmb_of_match,
++		.pm = pm_sleep_ptr(&srpmb_pm_ops),
++		/* the secure world keeps the buffer's address for good */
++		.suppress_bind_attrs = true,
++	},
++};
++
++static int __init srpmb_init(void)
++{
++	return platform_driver_register(&srpmb_driver);
++}
++/* no module_exit, for the same reason */
++module_init(srpmb_init);
++
++MODULE_DESCRIPTION("Exynos RPMB relay for the secure OS");
++MODULE_LICENSE("GPL");

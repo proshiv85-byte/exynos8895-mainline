@@ -53,6 +53,7 @@ As tested on the S8+:
 | Suspend | suspend-to-idle (s2idle, `echo mem > /sys/power/state`): devices and the screen are off, the CPUs idle until the power key, the RTC alarm, a call, a text or Wi-Fi traffic (WoWLAN) wakes the phone. No deep sleep yet (the SoC stays powered) |
 | Modem (Shannon CP) | boots, registers on LTE, mobile data works on `rmnet0` (~13 Mbit/s down on my test); AT commands on `/dev/umts_router`. The test tools in [`tools/modem`](tools/modem) boot the CP from the RADIO partition themselves (no Android binaries), see [notes/modem.md](notes/modem.md). ModemManager drives it through an own plugin ([`tools/modemmanager`](tools/modemmanager)): registration, data, calls and texts (tested on an S8 and the S8+). Voice over LTE works through an own IMS client (`tools/modem/imsd.py`), calls both ways with sound, tested on one network with the S8+ ([notes](notes/modem.md#voice-over-lte)), from the command line or with Android's dialer in the [AOSP 17 build](android/aosp/README.md); no emergency calls. Audio of calls over the older networks works on a WIP kernel branch |
 | Sensors | accelerometer, gyroscope, magnetometer, barometer, light, proximity work as IIO devices behind the BCM4773 sensor hub (new driver, `bcm4773-sensorhub`); screen rotation, light and proximity through iio-sensor-proxy. Needs Samsung's `lhd` from the VENDOR partition in a small chroot and the hub patch from Samsung's kernel, see [`tools/sensorhub`](tools/sensorhub) and [notes/sensors.md](notes/sensors.md). Flip cover hall sensor as a lid switch |
+| Fingerprint | works on the S8+ in the [AOSP 17 build](android/aosp/README.md), through Samsung's trustlets in the secure world (Trustonic TEE); not tried on Linux ([notes](notes/fingerprint.md)) |
 | Cameras | front camera (S5K3H1, 8 MP) works: raw capture at 3264x2448 / 1632x1224, 30 fps, through the CSIS MIPI receiver's own DMA (no Samsung ISP); libcamera's software ISP makes it a normal camera (needs the libcamera patches in [`tools/libcamera`](tools/libcamera)), see [notes/camera.md](notes/camera.md). Contrast autofocus (libcamera patch). Rear camera (S5K2L2, 12 MP, behind the 73C3 companion chip) works at 2016x1512, 30 fps, through CSIS0, with autofocus and OIS, and at 4032x3024 |
 | Android | AOSP 17 built from source boots to a usable phone: display, touch, Wi-Fi, Bluetooth audio, loudspeaker, sensors, cameras, charging, mobile data, texts and calls over VoLTE; see [android/aosp](android/aosp/README.md). Experimental |
 
@@ -138,6 +139,8 @@ As tested on the S8+:
   homecharlygit, from the ztOS S8+ port)
 - Bluetooth: BCM4361 on UART1 for `hci_bcm`/`btbcm` (its placeholder
   address is marked unconfigured, so userspace sets the real one)
+- secure world: Trustonic's Kinibi 400 driver (`trustonic`), an RPMB relay for
+  it (`exynos-srpmb`) and the fingerprint sensor behind it (`vfsspi-secure`)
 - ADC: Exynos8895 variant of `exynos_adc`; the battery, charger and USB
   connector thermistors are read through it with `generic-adc-thermal`
 - `stmfts`: FTS8 variant (`st,stmfts8`)

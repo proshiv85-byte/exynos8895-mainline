@@ -1,7 +1,7 @@
 From 17ca907516166db69815a2b861d031e15d2f28f2 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Wed, 23 Dec 2026 09:13:52 +0000
-Subject: [PATCH 165/169] misc: samsung-shannon: count the CP's wake-ups
+Subject: [PATCH 165/174] misc: samsung-shannon: count the CP's wake-ups
 
 When the CP's mailbox ends a system sleep, report a wakeup event, so that
 userspace can tell what woke the system. PowerDevil took these wake-ups for

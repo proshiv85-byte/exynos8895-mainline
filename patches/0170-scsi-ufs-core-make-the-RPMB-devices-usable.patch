@@ -1,0 +1,89 @@
+From 72d7d1344a24dbac6ad4a6527883ca8636f25ac4 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Wed, 30 Dec 2026 11:15:15 +0200
+Subject: [PATCH 170/174] scsi: ufs: core: make the RPMB devices usable
+
+The driver core refuses a device on a bus that was never registered, and
+nothing registers ufs_rpmb_bus_type. The RPMB devices don't need a bus of
+their own, so drop it.
+
+The first command to the RPMB unit after a reset is answered with a unit
+attention condition and not executed. Send it again.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/ufs/core/ufs-rpmb.c | 33 ++++++++++++++++++++++++++-------
+ 1 file changed, 26 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/ufs/core/ufs-rpmb.c b/drivers/ufs/core/ufs-rpmb.c
+index aa925cbb0..60f3ddcbf 100644
+--- a/drivers/ufs/core/ufs-rpmb.c
++++ b/drivers/ufs/core/ufs-rpmb.c
+@@ -17,6 +17,9 @@
+ #include <linux/rpmb.h>
+ #include <linux/string.h>
+ #include <linux/list.h>
++#include <scsi/scsi_common.h>
++#include <scsi/scsi_device.h>
++#include <scsi/scsi_proto.h>
+ #include <ufs/ufshcd.h>
+ #include <linux/unaligned.h>
+ #include "ufshcd-priv.h"
+@@ -24,10 +27,6 @@
+ #define UFS_RPMB_SEC_PROTOCOL		0xEC	/* JEDEC UFS application */
+ #define UFS_RPMB_SEC_PROTOCOL_ID	0x01	/* JEDEC UFS RPMB protocol ID, CDB byte3 */
+ 
+-static const struct bus_type ufs_rpmb_bus_type = {
+-	.name = "ufs_rpmb",
+-};
+-
+ /* UFS RPMB device structure */
+ struct ufs_rpmb_dev {
+ 	u8 region_id;
+@@ -40,15 +39,36 @@ struct ufs_rpmb_dev {
+ static int ufs_sec_submit(struct ufs_hba *hba, u16 spsp, void *buffer, size_t len, bool send)
+ {
+ 	struct scsi_device *sdev = hba->ufs_rpmb_wlun;
++	struct scsi_sense_hdr sshdr = { };
++	const struct scsi_exec_args args = {
++		.sshdr = &sshdr,
++	};
+ 	u8 cdb[12] = { };
++	int retries = 3;
++	int ret;
+ 
+ 	cdb[0] = send ? SECURITY_PROTOCOL_OUT : SECURITY_PROTOCOL_IN;
+ 	cdb[1] = UFS_RPMB_SEC_PROTOCOL;
+ 	put_unaligned_be16(spsp, &cdb[2]);
+ 	put_unaligned_be32(len, &cdb[6]);
+ 
+-	return scsi_execute_cmd(sdev, cdb, send ? REQ_OP_DRV_OUT : REQ_OP_DRV_IN,
+-				buffer, len, /*timeout=*/30 * HZ, 0, NULL);
++	/*
++	 * The first command after a reset only reports a unit attention
++	 * condition; it was not executed and has to be sent again.
++	 */
++	do {
++		ret = scsi_execute_cmd(sdev, cdb,
++				       send ? REQ_OP_DRV_OUT : REQ_OP_DRV_IN,
++				       buffer, len, /*timeout=*/30 * HZ, 0,
++				       &args);
++	} while (ret > 0 && scsi_sense_valid(&sshdr) &&
++		 sshdr.sense_key == UNIT_ATTENTION && --retries);
++
++	if (ret > 0 && scsi_sense_valid(&sshdr))
++		sdev_printk(KERN_ERR, sdev, "RPMB sense %x/%02x/%02x\n",
++			    sshdr.sense_key, sshdr.asc, sshdr.ascq);
++
++	return ret;
+ }
+ 
+ /* UFS RPMB route frames implementation */
+@@ -175,7 +195,6 @@ int ufs_rpmb_probe(struct ufs_hba *hba)
+ 
+ 		ufs_rpmb->hba = hba;
+ 		ufs_rpmb->dev.parent = &hba->ufs_rpmb_wlun->sdev_gendev;
+-		ufs_rpmb->dev.bus = &ufs_rpmb_bus_type;
+ 		ufs_rpmb->dev.release = ufs_rpmb_device_release;
+ 		dev_set_name(&ufs_rpmb->dev, "ufs_rpmb%d", region);
+ 

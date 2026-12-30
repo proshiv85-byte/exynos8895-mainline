@@ -1,7 +1,7 @@
 From 2d599ab319177e0ef2f9c8669ec6b1ad584921f1 Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Thu, 24 Dec 2026 15:49:41 +0000
-Subject: [PATCH 167/169] misc: samsung-shannon: give the CP the clock table
+Subject: [PATCH 167/174] misc: samsung-shannon: give the CP the clock table
  and the panel type
 
 The CP can ask for minimum CPU, memory and bus rates by level number, and

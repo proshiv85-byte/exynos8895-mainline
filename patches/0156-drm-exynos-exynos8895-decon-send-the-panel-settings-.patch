@@ -1,7 +1,7 @@
 From db33749405076a3b2353d29b5a783875a360dabf Mon Sep 17 00:00:00 2001
 From: Saihaj Johal <personal@sjohal.net>
 Date: Sun, 27 Dec 2026 22:03:26 +0000
-Subject: [PATCH 156/169] drm/exynos: exynos8895-decon: send the panel settings
+Subject: [PATCH 156/174] drm/exynos: exynos8895-decon: send the panel settings
  at every screen on
 
 The vendor driver sends its whole panel initialisation each time the

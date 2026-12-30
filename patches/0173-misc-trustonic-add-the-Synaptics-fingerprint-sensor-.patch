@@ -1,0 +1,603 @@
+From 616099cf03010b5e728f2d6febe52f130f031218 Mon Sep 17 00:00:00 2001
+From: proshiv85-byte <proshiv85@gmail.com>
+Date: Wed, 30 Dec 2026 11:15:15 +0200
+Subject: [PATCH 173/174] misc: trustonic: add the Synaptics fingerprint sensor
+ of the Galaxy S8
+
+A trustlet talks to the sensor over an SPI controller that belongs to the
+secure world. Left for Linux are the supply, the clocks and the data ready
+interrupt, with the character device and sysfs files Samsung's fingerprint
+library expects.
+
+The PERIC0 sysreg clock has to stay on too: the secure world sets the SPI
+mode of the controller there, and the sensor stays silent without it.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/misc/trustonic/Kconfig         |   9 +
+ drivers/misc/trustonic/Makefile        |   1 +
+ drivers/misc/trustonic/vfsspi-secure.c | 545 +++++++++++++++++++++++++
+ 3 files changed, 555 insertions(+)
+ create mode 100644 drivers/misc/trustonic/vfsspi-secure.c
+
+diff --git a/drivers/misc/trustonic/Kconfig b/drivers/misc/trustonic/Kconfig
+index 97c2f1fae..b4e23154b 100644
+--- a/drivers/misc/trustonic/Kconfig
++++ b/drivers/misc/trustonic/Kconfig
+@@ -11,6 +11,15 @@ config TRUSTONIC_KINIBI
+ 	  client library, which load the trustlets, e.g. the one behind the
+ 	  fingerprint sensor.
+ 
++config VFSSPI_SECURE
++	tristate "Synaptics fingerprint sensor behind the secure OS"
++	depends on TRUSTONIC_KINIBI
++	help
++	  The fingerprint sensor of the Samsung Galaxy S8 and S8+. Its SPI bus
++	  belongs to the secure world; this driver switches the supply and the
++	  clocks and passes the interrupt on to Samsung's fingerprint library,
++	  which talks to the trustlet.
++
+ config EXYNOS_SRPMB
+ 	tristate "RPMB relay for the secure OS"
+ 	depends on TRUSTONIC_KINIBI && RPMB && SCSI_UFSHCD
+diff --git a/drivers/misc/trustonic/Makefile b/drivers/misc/trustonic/Makefile
+index 3dae690ab..de018fb07 100644
+--- a/drivers/misc/trustonic/Makefile
++++ b/drivers/misc/trustonic/Makefile
+@@ -8,4 +8,5 @@ mcDrvModule-y := admin.o client.o clientlib.o fastcall.o iwp.o logging.o \
+ 
+ ccflags-y += -I$(src)
+ 
++obj-$(CONFIG_VFSSPI_SECURE) += vfsspi-secure.o
+ obj-$(CONFIG_EXYNOS_SRPMB) += exynos-srpmb.o
+diff --git a/drivers/misc/trustonic/vfsspi-secure.c b/drivers/misc/trustonic/vfsspi-secure.c
+new file mode 100644
+index 000000000..5871cee0f
+--- /dev/null
++++ b/drivers/misc/trustonic/vfsspi-secure.c
+@@ -0,0 +1,545 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Synaptics (Validity) fingerprint sensor behind the secure world
++ *
++ * On the Exynos 8895 phones the sensor's SPI controller belongs to a trustlet
++ * of the Trustonic Kinibi secure OS: Linux never sees the sensor's data. What
++ * is left to do here is the sensor's supply, the clocks of the controller, the
++ * data ready interrupt, and moving the secure OS to a fast core while it
++ * matches. The character device and the sysfs files are those of Samsung's
++ * kernel, for its fingerprint library.
++ */
++
++#include <linux/arm-smccc.h>
++#include <linux/cleanup.h>
++#include <linux/clk.h>
++#include <linux/cpufreq.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/pid.h>
++#include <linux/platform_device.h>
++#include <linux/pm_qos.h>
++#include <linux/pm_wakeup.h>
++#include <linux/sched/signal.h>
++#include <linux/spinlock.h>
++#include <linux/uaccess.h>
++
++#include "public/mc_linux_api.h"
++
++/* secure world: park the chip select before the supply goes off */
++#define FP_SMC_CS_SET			0x83000027
++
++#define VFSSPI_IOC_RESET		_IO('k', 2)
++#define VFSSPI_IOC_SET_CLK		_IOW('k', 3, unsigned int)
++#define VFSSPI_IOC_REGISTER_SIGNAL	_IOW('k', 5, unsigned int)
++#define VFSSPI_IOC_SET_DRDY_INT		_IOW('k', 8, unsigned int)
++#define VFSSPI_IOC_SUSPEND		_IO('k', 9)
++#define VFSSPI_IOC_POWER_ON		_IO('k', 13)
++#define VFSSPI_IOC_POWER_OFF		_IO('k', 14)
++#define VFSSPI_IOC_DISABLE_CLK		_IO('k', 15)
++#define VFSSPI_IOC_SET_SPI_CONFIG	_IO('k', 16)
++#define VFSSPI_IOC_RESET_SPI_CONFIG	_IO('k', 17)
++#define VFSSPI_IOC_GET_ORIENT		_IOR('k', 18, unsigned int)
++#define VFSSPI_IOC_CPU_SPEEDUP		_IOW('k', 19, unsigned int)
++#define VFSSPI_IOC_SET_SENSOR_TYPE	_IOW('k', 20, unsigned int)
++#define VFSSPI_IOC_SET_LOCKSCREEN	_IOW('k', 22, unsigned int)
++#define VFSSPI_IOC_POWER_CONTROL	_IOW('k', 23, unsigned int)
++
++/* the controller divides its clock by two: 13 MHz on the wire */
++#define VFSSPI_SCLK_RATE		26000000
++
++#define VFSSPI_TYPE_UNKNOWN		-1
++#define VFSSPI_TYPE_MIN			-2
++#define VFSSPI_TYPE_MAX			6
++
++#define VFSSPI_LITTLE_CPU		1
++#define VFSSPI_BIG_CPU			4
++
++/* time for user space to read the finger after a wake-up */
++#define VFSSPI_WAKE_MS			3000
++
++struct vfsspi_signal {
++	int pid;
++	int signal;
++};
++
++struct vfsspi {
++	struct device *dev;
++	struct miscdevice misc;
++	struct device *sysfs;
++	struct clk *sysreg;
++	struct clk *pclk;
++	struct clk *sclk;
++	struct gpio_desc *enable;
++	struct gpio_desc *drdy;
++	int irq;
++	bool upside_down;
++
++	struct mutex lock;		/* everything below but the irq state */
++	bool open;
++	bool powered;
++	bool clocked;
++	bool boosted;
++	struct cpufreq_policy *policy;
++	struct freq_qos_request freq_req;
++	int type;
++
++	spinlock_t irq_lock;		/* irq_on, pid, signal */
++	bool irq_on;
++	struct pid *pid;
++	int signal;
++};
++
++static void vfsspi_notify(struct vfsspi *fp)
++{
++	lockdep_assert_held(&fp->irq_lock);
++
++	if (fp->pid)
++		kill_pid(fp->pid, fp->signal, 1);
++}
++
++static void vfsspi_irq_set(struct vfsspi *fp, bool on)
++{
++	guard(spinlock_irqsave)(&fp->irq_lock);
++
++	if (fp->irq_on != on) {
++		fp->irq_on = on;
++		if (on)
++			enable_irq(fp->irq);
++		else
++			disable_irq_nosync(fp->irq);
++	}
++
++	/* the edge may have come before the interrupt was enabled */
++	if (on && gpiod_get_value(fp->drdy))
++		vfsspi_notify(fp);
++}
++
++static irqreturn_t vfsspi_irq(int irq, void *data)
++{
++	struct vfsspi *fp = data;
++
++	/* enabling the interrupt replays old edges */
++	if (!gpiod_get_value(fp->drdy))
++		return IRQ_HANDLED;
++
++	guard(spinlock_irqsave)(&fp->irq_lock);
++
++	/* one signal per request, the library enables it again */
++	if (fp->irq_on) {
++		fp->irq_on = false;
++		disable_irq_nosync(irq);
++		pm_wakeup_event(fp->dev, VFSSPI_WAKE_MS);
++		vfsspi_notify(fp);
++	}
++
++	return IRQ_HANDLED;
++}
++
++static void vfsspi_power(struct vfsspi *fp, bool on)
++{
++	struct arm_smccc_res res;
++
++	if (fp->powered == on)
++		return;
++
++	if (!on) {
++		arm_smccc_smc(FP_SMC_CS_SET, 0, 0, 0, 0, 0, 0, 0, &res);
++		dev_dbg(fp->dev, "chip select: %ld\n", (long)res.a0);
++	}
++
++	gpiod_set_value_cansleep(fp->enable, on);
++	fp->powered = on;
++}
++
++static int vfsspi_clock(struct vfsspi *fp, bool on)
++{
++	int ret;
++
++	if (fp->clocked == on)
++		return 0;
++
++	if (on) {
++		/*
++		 * The secure world switches the USI to SPI mode in the system
++		 * registers; without their clock the write is lost and the
++		 * sensor never answers.
++		 */
++		ret = clk_prepare_enable(fp->sysreg);
++		if (ret)
++			return ret;
++
++		ret = clk_prepare_enable(fp->pclk);
++		if (ret)
++			goto err_sysreg;
++
++		ret = clk_prepare_enable(fp->sclk);
++		if (ret)
++			goto err_pclk;
++
++		/* no sleep while the secure world uses the controller */
++		pm_stay_awake(fp->dev);
++	} else {
++		clk_disable_unprepare(fp->sclk);
++		clk_disable_unprepare(fp->pclk);
++		clk_disable_unprepare(fp->sysreg);
++		pm_relax(fp->dev);
++	}
++
++	fp->clocked = on;
++	return 0;
++
++err_pclk:
++	clk_disable_unprepare(fp->pclk);
++err_sysreg:
++	clk_disable_unprepare(fp->sysreg);
++	return ret;
++}
++
++static int vfsspi_boost(struct vfsspi *fp, bool on)
++{
++	int ret;
++
++	if (fp->boosted == on)
++		return 0;
++
++	if (on) {
++		fp->policy = cpufreq_cpu_get(VFSSPI_BIG_CPU);
++		if (fp->policy)
++			freq_qos_add_request(&fp->policy->constraints,
++					     &fp->freq_req, FREQ_QOS_MIN,
++					     fp->policy->cpuinfo.max_freq);
++	}
++
++	ret = mc_switch_core(on ? VFSSPI_BIG_CPU : VFSSPI_LITTLE_CPU);
++	if (on && ret)
++		dev_warn(fp->dev, "secure OS stays on its core: %d\n", ret);
++
++	if (!on && fp->policy) {
++		freq_qos_remove_request(&fp->freq_req);
++		cpufreq_cpu_put(fp->policy);
++		fp->policy = NULL;
++	}
++
++	fp->boosted = on;
++	return 0;
++}
++
++static int vfsspi_register_signal(struct vfsspi *fp, void __user *arg)
++{
++	struct vfsspi_signal sig;
++	struct pid *pid, *old;
++
++	if (copy_from_user(&sig, arg, sizeof(sig)))
++		return -EFAULT;
++
++	if (!valid_signal(sig.signal) || !sig.signal)
++		return -EINVAL;
++
++	pid = find_get_pid(sig.pid);
++	if (!pid)
++		return -ESRCH;
++
++	scoped_guard(spinlock_irqsave, &fp->irq_lock) {
++		old = fp->pid;
++		fp->pid = pid;
++		fp->signal = sig.signal;
++	}
++
++	put_pid(old);
++	return 0;
++}
++
++static long vfsspi_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct vfsspi *fp = container_of(file->private_data, struct vfsspi, misc);
++	void __user *uarg = (void __user *)arg;
++	u16 flag;
++	u32 val;
++
++	guard(mutex)(&fp->lock);
++
++	switch (cmd) {
++	case VFSSPI_IOC_RESET:
++	case VFSSPI_IOC_SUSPEND:
++	case VFSSPI_IOC_SET_SPI_CONFIG:
++	case VFSSPI_IOC_RESET_SPI_CONFIG:
++	case VFSSPI_IOC_SET_LOCKSCREEN:
++		/* nothing to do for this sensor */
++		return 0;
++	case VFSSPI_IOC_SET_CLK:
++		return vfsspi_clock(fp, true);
++	case VFSSPI_IOC_DISABLE_CLK:
++		return vfsspi_clock(fp, false);
++	case VFSSPI_IOC_REGISTER_SIGNAL:
++		return vfsspi_register_signal(fp, uarg);
++	case VFSSPI_IOC_SET_DRDY_INT:
++		if (get_user(flag, (u16 __user *)uarg))
++			return -EFAULT;
++
++		vfsspi_irq_set(fp, flag);
++		return 0;
++	case VFSSPI_IOC_POWER_ON:
++		vfsspi_power(fp, true);
++		return 0;
++	case VFSSPI_IOC_POWER_OFF:
++		vfsspi_power(fp, false);
++		return 0;
++	case VFSSPI_IOC_GET_ORIENT:
++		return put_user(fp->upside_down, (u32 __user *)uarg);
++	}
++
++	if (cmd != VFSSPI_IOC_POWER_CONTROL && cmd != VFSSPI_IOC_CPU_SPEEDUP &&
++	    cmd != VFSSPI_IOC_SET_SENSOR_TYPE)
++		return -ENOTTY;
++
++	if (get_user(val, (u32 __user *)uarg))
++		return -EFAULT;
++
++	if (cmd == VFSSPI_IOC_POWER_CONTROL) {
++		vfsspi_power(fp, val);
++		return 0;
++	}
++
++	if (cmd == VFSSPI_IOC_CPU_SPEEDUP)
++		return vfsspi_boost(fp, val);
++
++	/* what the trustlet found on the bus, for type_check */
++	if ((int)val < VFSSPI_TYPE_MIN || (int)val >= VFSSPI_TYPE_MAX)
++		return -EINVAL;
++
++	fp->type = val;
++	return 0;
++}
++
++static int vfsspi_open(struct inode *inode, struct file *file)
++{
++	struct vfsspi *fp = container_of(file->private_data, struct vfsspi, misc);
++
++	guard(mutex)(&fp->lock);
++
++	if (fp->open)
++		return -EBUSY;
++
++	fp->open = true;
++	return 0;
++}
++
++static int vfsspi_release(struct inode *inode, struct file *file)
++{
++	struct vfsspi *fp = container_of(file->private_data, struct vfsspi, misc);
++	struct pid *pid;
++
++	guard(mutex)(&fp->lock);
++
++	vfsspi_irq_set(fp, false);
++	scoped_guard(spinlock_irqsave, &fp->irq_lock) {
++		pid = fp->pid;
++		fp->pid = NULL;
++	}
++	put_pid(pid);
++
++	vfsspi_boost(fp, false);
++	vfsspi_clock(fp, false);
++	vfsspi_power(fp, false);
++	fp->open = false;
++	return 0;
++}
++
++static const struct file_operations vfsspi_fops = {
++	.owner = THIS_MODULE,
++	.open = vfsspi_open,
++	.release = vfsspi_release,
++	.unlocked_ioctl = vfsspi_ioctl,
++};
++
++static ssize_t name_show(struct device *dev, struct device_attribute *attr,
++			 char *buf)
++{
++	return sysfs_emit(buf, "NAMSAN\n");
++}
++static DEVICE_ATTR_RO(name);
++
++static ssize_t vendor_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	return sysfs_emit(buf, "SYNAPTICS\n");
++}
++static DEVICE_ATTR_RO(vendor);
++
++static ssize_t type_check_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct vfsspi *fp = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", fp->type);
++}
++static DEVICE_ATTR_RO(type_check);
++
++/* the sensor can wait for a finger by itself */
++static ssize_t adm_show(struct device *dev, struct device_attribute *attr,
++			char *buf)
++{
++	return sysfs_emit(buf, "1\n");
++}
++static DEVICE_ATTR_RO(adm);
++
++static struct attribute *vfsspi_attrs[] = {
++	&dev_attr_name.attr,
++	&dev_attr_vendor.attr,
++	&dev_attr_type_check.attr,
++	&dev_attr_adm.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(vfsspi);
++
++static const struct class vfsspi_class = {
++	.name = "fingerprint",
++};
++
++static int vfsspi_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct vfsspi *fp;
++	u32 rotation;
++	int ret;
++
++	fp = devm_kzalloc(dev, sizeof(*fp), GFP_KERNEL);
++	if (!fp)
++		return -ENOMEM;
++
++	fp->dev = dev;
++	fp->type = VFSSPI_TYPE_UNKNOWN;
++	mutex_init(&fp->lock);
++	spin_lock_init(&fp->irq_lock);
++	platform_set_drvdata(pdev, fp);
++
++	if (!of_property_read_u32(dev->of_node, "rotation", &rotation))
++		fp->upside_down = rotation == 180;
++
++	fp->sysreg = devm_clk_get(dev, "sysreg");
++	if (IS_ERR(fp->sysreg))
++		return dev_err_probe(dev, PTR_ERR(fp->sysreg), "no sysreg\n");
++
++	fp->pclk = devm_clk_get(dev, "pclk");
++	if (IS_ERR(fp->pclk))
++		return dev_err_probe(dev, PTR_ERR(fp->pclk), "no pclk\n");
++
++	fp->sclk = devm_clk_get(dev, "sclk");
++	if (IS_ERR(fp->sclk))
++		return dev_err_probe(dev, PTR_ERR(fp->sclk), "no sclk\n");
++
++	if (clk_get_rate(fp->sclk) != VFSSPI_SCLK_RATE)
++		dev_warn(dev, "sclk at %lu Hz\n", clk_get_rate(fp->sclk));
++
++	fp->enable = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
++	if (IS_ERR(fp->enable))
++		return dev_err_probe(dev, PTR_ERR(fp->enable), "no enable GPIO\n");
++
++	fp->drdy = devm_gpiod_get(dev, "drdy", GPIOD_IN);
++	if (IS_ERR(fp->drdy))
++		return dev_err_probe(dev, PTR_ERR(fp->drdy), "no drdy GPIO\n");
++
++	fp->irq = gpiod_to_irq(fp->drdy);
++	if (fp->irq < 0)
++		return dev_err_probe(dev, fp->irq, "no drdy interrupt\n");
++
++	ret = devm_request_irq(dev, fp->irq, vfsspi_irq,
++			       IRQF_TRIGGER_RISING | IRQF_NO_AUTOEN,
++			       "fingerprint", fp);
++	if (ret)
++		return ret;
++
++	device_init_wakeup(dev, true);
++
++	fp->sysfs = device_create_with_groups(&vfsspi_class, dev, 0, fp,
++					      vfsspi_groups, "fingerprint");
++	if (IS_ERR(fp->sysfs))
++		return PTR_ERR(fp->sysfs);
++
++	fp->misc.minor = MISC_DYNAMIC_MINOR;
++	fp->misc.name = "vfsspi";
++	fp->misc.fops = &vfsspi_fops;
++	fp->misc.parent = dev;
++	ret = misc_register(&fp->misc);
++	if (ret)
++		device_unregister(fp->sysfs);
++
++	return ret;
++}
++
++static void vfsspi_remove(struct platform_device *pdev)
++{
++	struct vfsspi *fp = platform_get_drvdata(pdev);
++
++	misc_deregister(&fp->misc);
++	device_unregister(fp->sysfs);
++}
++
++static int vfsspi_suspend(struct device *dev)
++{
++	struct vfsspi *fp = dev_get_drvdata(dev);
++
++	/* waiting for a finger: that may wake the phone */
++	if (READ_ONCE(fp->irq_on))
++		enable_irq_wake(fp->irq);
++
++	return 0;
++}
++
++static int vfsspi_resume(struct device *dev)
++{
++	struct vfsspi *fp = dev_get_drvdata(dev);
++
++	if (irqd_is_wakeup_set(irq_get_irq_data(fp->irq)))
++		disable_irq_wake(fp->irq);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(vfsspi_pm_ops, vfsspi_suspend, vfsspi_resume);
++
++static const struct of_device_id vfsspi_of_match[] = {
++	{ .compatible = "samsung,dream-secure-fingerprint" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, vfsspi_of_match);
++
++static struct platform_driver vfsspi_driver = {
++	.probe = vfsspi_probe,
++	.remove = vfsspi_remove,
++	.driver = {
++		.name = "vfsspi-secure",
++		.of_match_table = vfsspi_of_match,
++		.pm = pm_sleep_ptr(&vfsspi_pm_ops),
++	},
++};
++
++static int __init vfsspi_init(void)
++{
++	int ret = class_register(&vfsspi_class);
++
++	if (ret)
++		return ret;
++
++	ret = platform_driver_register(&vfsspi_driver);
++	if (ret)
++		class_unregister(&vfsspi_class);
++
++	return ret;
++}
++module_init(vfsspi_init);
++
++static void __exit vfsspi_exit(void)
++{
++	platform_driver_unregister(&vfsspi_driver);
++	class_unregister(&vfsspi_class);
++}
++module_exit(vfsspi_exit);
++
++MODULE_DESCRIPTION("Synaptics fingerprint sensor behind the secure world");
++MODULE_LICENSE("GPL");

@@ -13,6 +13,11 @@ firmware_directories /vendor/firmware/
 # Bluetooth (hci_uart on UART1)
 /dev/ttySAC1              0660   bluetooth  bluetooth
 
+# secure world: the TEE's daemon and its clients, fingerprint sensor (tee/)
+/dev/mobicore             0600   system     system
+/dev/mobicore-user        0666   system     system
+/dev/vfsspi               0660   system     system
+
 # sysfs nodes the framework writes
 /sys/class/backlight/panel brightness  0664  system  system
 /sys/class/devfreq/*       min_freq    0664  system  system
