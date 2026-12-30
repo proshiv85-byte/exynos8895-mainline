@@ -1,0 +1,33 @@
+From 43781241b208cdfaacdcc9291a81394e05521c42 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 28 Dec 2026 16:33:06 +0000
+Subject: [PATCH] firmware: samsung: acpm: sleep 100-150 us while polling for
+ the reply
+
+An Exynos8895 APM DVFS reply takes ~300 us, so usleep_range(20, 40)
+wakes the CPU ~10 times per transfer. With CPU, MIF and INT DVFS active,
+that generated thousands of extra arch_timer interrupts per second.
+
+Raising the polling sleep to usleep_range(100, 150) cuts idle arch_timer
+interrupts to ~250/s and active scrolling interrupts roughly in half
+with zero ACPM timeouts and better scrolling frame pacing in A/B tests
+on a Galaxy S8 (20 vs 60 vs 100 vs 150 us).
+
+Assisted-by: Gemini
+---
+ drivers/firmware/samsung/exynos-acpm.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/firmware/samsung/exynos-acpm.c b/drivers/firmware/samsung/exynos-acpm.c
+index 674d9ce5c..676cface5 100644
+--- a/drivers/firmware/samsung/exynos-acpm.c
++++ b/drivers/firmware/samsung/exynos-acpm.c
+@@ -406,7 +406,7 @@ static int acpm_dequeue_by_polling(struct acpm_chan *achan,
+ 		 * deadline-class kthread otherwise burned in udelay() hundreds
+ 		 * of times a second, keeping its CPU from everything else.
+ 		 */
+-		usleep_range(20, 40);
++		usleep_range(100, 150);
+ 	} while (ktime_before(ktime_get(), timeout));
+ 
+ 	dev_err(dev, "Timeout! ch:%u s:%u bitmap:%lx.\n",
