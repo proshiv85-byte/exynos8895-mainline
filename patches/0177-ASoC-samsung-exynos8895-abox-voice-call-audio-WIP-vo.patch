@@ -1,0 +1,830 @@
+From be6ea7633211545451c5699cc8f944bef35b0424 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 23 Dec 2026 20:57:39 +0000
+Subject: [PATCH 177/180] ASoC: samsung: exynos8895-abox: voice call audio
+ (WIP, voice=1)
+
+The modem's speech frames don't pass through Linux. Its voice firmware (VSS)
+comes with the CP's image, lies in the CP's memory and is run by the A-Box's
+Calliope firmware, which plays the downlink through RDMA4 and takes the uplink
+from WDMA2. With voice=1 the driver
+
+- maps the CP's VSS memory for the firmware instead of a private buffer, and
+  clears the magic word a warm reboot leaves there. No ABOX_START_VSS: a task
+  of the firmware polls for the word and starts VSS itself
+- answers the firmware's clock requests, with the INT bus floor of the vendor
+  kernel (533 MHz for gear 1, 400 MHz for gear 2). gear_min=2 by default: the
+  Cortex-A7 hangs at gear 1 when the INT voltage is too low
+- hands the VTS SRAM to the A-Box as its L2 cache during a call; without it
+  VSS sends silence
+- starts and stops the two DMAs, while debugfs exynos8895-abox/call is open
+
+Without voice=1 nothing changes.
+
+The recipe (VSS mapping, L2 cache, clock, DMA set-up) is from Athul's Galaxy
+Note 8 work, github.com/athulkrishnan97/postmarketos-note8-RIL (GPL-2.0
+kernel patches); the period size, order and routes are from a call recorded on
+a Galaxy S8 with the vendor kernel.
+
+Tested on a Galaxy S8: incoming and outgoing calls on 2G, clear in both
+directions on the earpiece.
+
+To do: a PCM instead of debugfs, an interconnect path and the VSS memory from
+the device tree, a CP restart (needs a reboot for call sound now).
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ sound/soc/samsung/exynos8895-abox.c | 619 +++++++++++++++++++++++++++-
+ 1 file changed, 614 insertions(+), 5 deletions(-)
+
+diff --git a/sound/soc/samsung/exynos8895-abox.c b/sound/soc/samsung/exynos8895-abox.c
+index 1054e9b7a..02f2b355a 100644
+--- a/sound/soc/samsung/exynos8895-abox.c
++++ b/sound/soc/samsung/exynos8895-abox.c
+@@ -17,7 +17,9 @@
+  */
+ 
+ #include <linux/bitfield.h>
++#include <linux/debugfs.h>
+ #include <linux/delay.h>
++#include <linux/devfreq.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/firmware.h>
+ #include <linux/interrupt.h>
+@@ -28,10 +30,13 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
++#include <linux/of_reserved_mem.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_qos.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
++#include <linux/seq_file.h>
+ #include <linux/workqueue.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+@@ -83,6 +88,9 @@
+ #define CA7_ENABLE_CPU		BIT(15)
+ #define CA7_OPTION_PD_BIT16	BIT(16)	/* set by the vendor abox_off sequence */
+ 
++#define PMU_VTS_STATUS		0x41a4
++#define VTS_STATUS_ON		GENMASK(3, 0)
++
+ /* ABOX SYSREG */
+ #define SYSREG_L2_CACHE_CON	0x0328
+ #define SYSREG_MISC_CON		0x032c
+@@ -97,9 +105,11 @@
+ #define ROUTE_SIFS0		1
+ #define ABOX_ROUTE_CTRL1	0x0044
+ #define ROUTE_NSRC0		GENMASK(3, 0)
++#define ROUTE_NSRC1		GENMASK(7, 4)
+ #define ROUTE_NSRC_UAIF0	8
+ #define ABOX_SPUS_CTRL0		0x0200
+ #define SPUS_RDMA0		GENMASK(3, 0)
++#define SPUS_RDMA4		GENMASK(19, 16)
+ #define SPUS_ASRC		BIT(0)
+ #define SPUS_OUT		GENMASK(2, 1)
+ #define SPUS_OUT_SIFS0		1
+@@ -107,6 +117,8 @@
+ #define ABOX_SPUM_CTRL0		0x0300
+ #define SPUM_NSRC0_ASRC		BIT(4)
+ #define SPUM_NSRC0_OUT		BIT(7)	/* clear: SIFM0 to WDMA1 */
++#define SPUM_NSRC1		GENMASK(11, 8)
++#define SPUM_ASRC		BIT(0)
+ #define ABOX_SPUM_CTRL1		0x0304
+ #define SPUM_MIXP_FORMAT	GENMASK(12, 8)
+ 
+@@ -120,6 +132,9 @@
+ #define ABOX_SPUS_CTRL1		0x0204
+ #define SPUS_MIXP_FORMAT	GENMASK(4, 0)
+ 
++#define ABOX_SPUM_CTRL3		0x030c
++#define SPUM_SIFM1_FLUSH	BIT(1)
++
+ #define ABOX_UAIF_CTRL0(x)	(0x0500 + 0x10 * (x))
+ #define UAIF_SPK_ENABLE		BIT(0)
+ #define UAIF_MIC_ENABLE		BIT(1)
+@@ -160,6 +175,19 @@ static const unsigned int abox_uaifs[] = { 0, 4 };
+ /* voice processing memory, shared with the modem on the vendor kernel */
+ #define IOVA_VSS_FIRMWARE	0xa0000000
+ #define VSS_SIZE		(SZ_4M + SZ_2M)
++/*
++ * The voice firmware (VSS) comes with the CP's image and lies in the CP's
++ * memory. The CP sets the magic word once it is there; a task of the Calliope
++ * firmware polls for it from boot on, starts VSS and writes an ack ("0ASC").
++ */
++#define CP_VSS_OFFSET		0x7a00000
++#define VSS_STATUS_OFFSET	0x500000
++#define VSS_MAGIC		0x00
++#define VSS_MAGIC_READY		0xfaceba98
++#define VSS_ACK			0x1c
++/* in SYSREG_VTS: gives the VTS SRAM to the A-Box, as its L2 cache */
++#define VTS_SHARED_MEM_CTRL	0x1402100c
++#define VTS_MEM_SEL_ABOX	BIT(0)
+ /* debug dump area: the 4 MiB carve-out the bootloader reserves for ABOX */
+ #define IOVA_DUMP_BUFFER	0xd0000000
+ #define DUMP_PHYS		0xea800000
+@@ -180,6 +208,11 @@ enum abox_system_msg {
+ 	ABOX_SUSPEND = 1,
+ 	ABOX_RESUME = 2,
+ 	ABOX_BOOT_DONE = 3,
++	ABOX_CHANGE_GEAR = 4,
++	ABOX_START_L2C_CONTROL = 5,
++	ABOX_END_L2C_CONTROL = 6,
++	ABOX_REQUEST_L2C = 8,
++	ABOX_CHANGED_GEAR = 9,
+ 	ABOX_REPORT_LOG = 0x10,
+ 	ABOX_REPORT_FAULT = 0xfa,
+ };
+@@ -245,6 +278,14 @@ struct abox_ipc_msg {
+  */
+ #define ABOX_FORMATS		(SNDRV_PCM_FMTBIT_S16_LE)
+ 
++/* who asks for a Cortex-A7 clock */
++#define GEAR_ID_BOOT		0xb00d
++#define GEAR_ID_CALL_VSS	0xca11
++#define GEAR_ID_CALL_KERNEL	0xca12
++#define GEAR_FASTEST		1	/* PLL_AUD: 1180 MHz */
++#define GEAR_DEFAULT		3	/* PLL_AUD / 3: 393 MHz */
++#define GEAR_NONE		12
++
+ struct abox {
+ 	struct device *dev;
+ 	void __iomem *sfr;
+@@ -282,6 +323,26 @@ struct abox {
+ 	struct snd_pcm_substream *substream[2];
+ 	u32 pointer[2];
+ 	bool buffer_mapped[2];
++
++	/* voice calls, only with voice=1 */
++	void __iomem *vss_status;
++	void *call_buf[2];
++	struct mutex call_lock;		/* call, start and stop */
++	bool call;
++	struct work_struct voice_work;	/* applies the requests below */
++	spinlock_t voice_lock;
++	struct {
++		u32 id;
++		u32 gear;
++	} gear_req[4];
++	bool gear_reply;		/* the firmware waits for CHANGED_GEAR */
++	bool l2c_fw, l2c_call;
++	unsigned int gear;
++	bool l2c_on;
++	struct completion l2c_done;
++	struct devfreq *bus_int;
++	struct dev_pm_qos_request int_qos;
++	struct dentry *debugfs;
+ };
+ 
+ static const struct {
+@@ -301,6 +362,39 @@ static const struct {
+ 	},
+ };
+ 
++/*
++ * The "call" DMAs: VSS writes the downlink to RDMA4 and reads the uplink from
++ * WDMA2. They are started like PCMs, but no samples pass through Linux.
++ */
++static const struct {
++	enum abox_ipc_id ipcid;
++	int channel;
++	u32 iova;
++	unsigned int status;
++} abox_call_dma[2] = {
++	{ IPC_PCMPLAYBACK, 4, IOVA_RDMA_BUFFER(4), ABOX_RDMA_STATUS(4) },
++	{ IPC_PCMCAPTURE, 2, IOVA_WDMA_BUFFER(2), ABOX_WDMA_STATUS(2) },
++};
++
++/* what the vendor's audio HAL uses for them */
++#define CALL_RATE		48000
++#define CALL_CHANNELS		2
++#define CALL_PERIOD_BYTES	(160 * CALL_CHANNELS * 2)
++#define CALL_PERIODS		2
++#define CALL_BUF_SIZE		SZ_128K
++
++static bool voice;
++module_param(voice, bool, 0444);
++MODULE_PARM_DESC(voice, "voice calls: share the modem's voice firmware memory with the A-Box (experimental, blocks system sleep)");
++
++static unsigned int gear_min = 2;
++module_param(gear_min, uint, 0644);
++MODULE_PARM_DESC(gear_min, "fastest Cortex-A7 clock in a call, 1: 1180 MHz, 2: 590 MHz, 3: 393 MHz");
++
++static bool voice_log;
++module_param(voice_log, bool, 0644);
++MODULE_PARM_DESC(voice_log, "print the firmware's log at the end of a call");
++
+ /* sample format code used by SPUS and UAIF */
+ static unsigned int abox_format(unsigned int width, unsigned int channels)
+ {
+@@ -398,6 +492,51 @@ static int abox_pcm_ipc(struct abox *abox, int dir, enum abox_pcm_msg type,
+ 	return abox_ipc(abox, msg);
+ }
+ 
++/* record a clock request; voice_lock held */
++static void abox_gear_request(struct abox *abox, u32 id, u32 gear)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(abox->gear_req); i++) {
++		if (abox->gear_req[i].id && abox->gear_req[i].id != id)
++			continue;
++		abox->gear_req[i].id = id;
++		abox->gear_req[i].gear = gear;
++		return;
++	}
++	dev_warn_ratelimited(abox->dev, "too many clock requests (%#x)\n", id);
++}
++
++static void abox_voice_ipc(struct abox *abox, const struct abox_ipc_msg *msg)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&abox->voice_lock, flags);
++	switch (msg->msg.system.msgtype) {
++	case ABOX_CHANGE_GEAR:
++		dev_dbg(abox->dev, "gear %d for %#x\n", msg->msg.system.param1,
++			msg->msg.system.param2);
++		if (msg->msg.system.param2 == GEAR_ID_BOOT)
++			break;
++		abox_gear_request(abox, msg->msg.system.param2,
++				  msg->msg.system.param1);
++		/* VSS knows what it needs: drop the request made for it */
++		if (msg->msg.system.param2 == GEAR_ID_CALL_VSS)
++			abox_gear_request(abox, GEAR_ID_CALL_KERNEL, GEAR_NONE);
++		abox->gear_reply = true;
++		schedule_work(&abox->voice_work);
++		break;
++	case ABOX_REQUEST_L2C:
++		abox->l2c_fw = msg->msg.system.param1;
++		schedule_work(&abox->voice_work);
++		break;
++	case ABOX_END_L2C_CONTROL:
++		complete(&abox->l2c_done);
++		break;
++	}
++	spin_unlock_irqrestore(&abox->voice_lock, flags);
++}
++
+ static void abox_handle_ipc(struct abox *abox, unsigned int irq)
+ {
+ 	struct abox_ipc_msg msg;
+@@ -425,6 +564,8 @@ static void abox_handle_ipc(struct abox *abox, unsigned int irq)
+ 			dev_err(abox->dev, "firmware fault %d: %08x %08x\n",
+ 				msg.msg.system.param1, msg.msg.system.param2,
+ 				msg.msg.system.param3);
++		} else if (voice) {
++			abox_voice_ipc(abox, &msg);
+ 		}
+ 		break;
+ 	case IPC_PCMPLAYBACK:
+@@ -459,6 +600,8 @@ static void abox_dump_log(struct abox *abox)
+ 		base = (void __force *)abox->sram + addr;
+ 		writer = readl(abox->sram + addr);
+ 		size = readl(abox->sram + addr + 8);
++	} else if (addr >= IOVA_DRAM_FIRMWARE + DRAM_FIRMWARE_SIZE - SZ_128K) {
++		return;		/* not in the firmware's own memory */
+ 	} else {
+ 		base = abox->dram + addr - IOVA_DRAM_FIRMWARE;
+ 		writer = ((u32 *)base)[0];
+@@ -691,6 +834,350 @@ static void abox_configure(struct abox *abox)
+ 	abox_update(abox, ABOX_SPUM_CTRL0, SPUM_NSRC0_ASRC | SPUM_NSRC0_OUT, 0);
+ }
+ 
++/*
++ * Voice calls. The modem's speech frames never pass through Linux: its voice
++ * firmware (VSS), which the Calliope firmware runs, moves them between the
++ * CP's memory and the call DMAs. What is left to do here is what the vendor
++ * driver does: the clock and L2 cache VSS asks for, the routes, and starting
++ * and stopping the two DMAs. UAIF0 has to run meanwhile, that is, the normal
++ * playback and capture streams have to be open.
++ */
++
++/* the INT bus floor for a Cortex-A7 clock (vendor pm_qos_int), in kHz */
++static s32 abox_gear_int_khz(unsigned int gear)
++{
++	return gear == 1 ? 533000 : gear == 2 ? 400000 : 0;
++}
++
++/* hw_lock held */
++static void abox_apply_gear(struct abox *abox, unsigned int gear)
++{
++	s32 khz;
++
++	/* without a raised INT voltage the A7 hangs at the full PLL rate */
++	if (gear < 2 && !abox->bus_int)
++		gear = 2;
++	if (gear == abox->gear)
++		return;
++
++	khz = abox_gear_int_khz(gear);
++	if (gear < abox->gear && abox->bus_int) {
++		if (dev_pm_qos_update_request(&abox->int_qos, khz) < 0 ||
++		    READ_ONCE(abox->bus_int->previous_freq) < khz * 1000UL) {
++			dev_warn(abox->dev, "INT bus not at %d kHz, no gear %u\n",
++				 khz, gear);
++			dev_pm_qos_update_request(&abox->int_qos,
++						  abox_gear_int_khz(abox->gear));
++			return;
++		}
++	}
++	if (abox_cmu_div(abox, CMU_DIV_PLL, gear - 1))
++		dev_warn(abox->dev, "Cortex-A7 divider busy\n");
++	if (gear > abox->gear && abox->bus_int)
++		dev_pm_qos_update_request(&abox->int_qos, khz);
++	abox->gear = gear;
++	dev_info(abox->dev, "Cortex-A7 at %u kHz\n", AUD_PLL_RATE / 1000 / gear);
++}
++
++/* hw_lock held */
++static void abox_apply_l2c(struct abox *abox, bool on)
++{
++	struct abox_ipc_msg msg = { .ipcid = IPC_SYSTEM };
++	void __iomem *ctrl;
++	u32 status;
++
++	if (on == abox->l2c_on)
++		return;
++	/* a register access with the VTS domain off would hang the bus */
++	if (regmap_read(abox->pmu, PMU_VTS_STATUS, &status) ||
++	    (status & VTS_STATUS_ON) != VTS_STATUS_ON) {
++		dev_err(abox->dev, "VTS is off, no L2 cache for calls\n");
++		return;
++	}
++	ctrl = ioremap(VTS_SHARED_MEM_CTRL, 4);
++	if (!ctrl)
++		return;
++
++	if (on)
++		writel(VTS_MEM_SEL_ABOX, ctrl);
++	reinit_completion(&abox->l2c_done);
++	msg.msg.system.msgtype = ABOX_START_L2C_CONTROL;
++	msg.msg.system.param1 = on;
++	if (abox_ipc(abox, &msg) ||
++	    !wait_for_completion_timeout(&abox->l2c_done, HZ)) {
++		/* it may use the SRAM all the same: leave it to the A-Box */
++		dev_err(abox->dev, "no answer to L2 cache %s\n",
++			on ? "on" : "off");
++	} else {
++		if (!on)
++			writel(0, ctrl);
++		abox->l2c_on = on;
++		dev_info(abox->dev, "L2 cache %s\n", on ? "on" : "off");
++	}
++	iounmap(ctrl);
++}
++
++static void abox_voice_work(struct work_struct *work)
++{
++	struct abox *abox = container_of(work, struct abox, voice_work);
++	struct abox_ipc_msg msg = { .ipcid = IPC_SYSTEM };
++	unsigned int gear = GEAR_DEFAULT;
++	bool l2c, reply;
++	u64 now;
++	int i;
++
++	mutex_lock(&abox->hw_lock);
++	if (!abox->booted)
++		goto out;
++
++	spin_lock_irq(&abox->voice_lock);
++	for (i = 0; i < ARRAY_SIZE(abox->gear_req); i++)
++		if (abox->gear_req[i].id)
++			gear = min(gear, abox->gear_req[i].gear);
++	l2c = abox->l2c_fw || abox->l2c_call;
++	reply = abox->gear_reply;
++	abox->gear_reply = false;
++	spin_unlock_irq(&abox->voice_lock);
++
++	gear = max3(gear, READ_ONCE(gear_min), GEAR_FASTEST);
++	abox_apply_gear(abox, min(gear, GEAR_DEFAULT));
++	if (reply) {
++		now = ktime_get_ns();
++		msg.msg.system.msgtype = ABOX_CHANGED_GEAR;
++		msg.msg.system.param1 = AUD_PLL_RATE / abox->gear;
++		msg.msg.system.param3 = do_div(now, NSEC_PER_SEC);
++		msg.msg.system.param2 = now;
++		abox_ipc(abox, &msg);
++	}
++	abox_apply_l2c(abox, l2c);
++out:
++	mutex_unlock(&abox->hw_lock);
++}
++
++/* what the call itself needs, on top of the firmware's own requests */
++static void abox_call_resources(struct abox *abox, bool on)
++{
++	spin_lock_irq(&abox->voice_lock);
++	abox_gear_request(abox, GEAR_ID_CALL_KERNEL,
++			  on ? GEAR_FASTEST : GEAR_NONE);
++	if (!on)	/* also when VSS never let go */
++		abox_gear_request(abox, GEAR_ID_CALL_VSS, GEAR_NONE);
++	abox->l2c_call = on;
++	if (!on)
++		abox->l2c_fw = false;
++	spin_unlock_irq(&abox->voice_lock);
++	schedule_work(&abox->voice_work);
++	flush_work(&abox->voice_work);
++}
++
++static int abox_call_ipc(struct abox *abox, int i, enum abox_pcm_msg type,
++			 struct abox_ipc_msg *msg)
++{
++	msg->ipcid = abox_call_dma[i].ipcid;
++	msg->task_id = abox_call_dma[i].channel;
++	msg->msg.pcmtask.msgtype = type;
++	msg->msg.pcmtask.channel_id = abox_call_dma[i].channel;
++	return abox_ipc(abox, msg);
++}
++
++static int abox_call_dma_start(struct abox *abox, int i)
++{
++	struct abox_ipc_msg msg = { };
++	int ret;
++
++	memset(abox->call_buf[i], 0, CALL_BUF_SIZE);
++	wmb();	/* cleared before the DMA reads it */
++
++	ret = abox_call_ipc(abox, i, PCM_PLTDAI_OPEN, &msg);
++	if (ret)
++		return ret;
++	msg.msg.pcmtask.param.setbuff.phyaddr = abox_call_dma[i].iova;
++	msg.msg.pcmtask.param.setbuff.size = CALL_PERIOD_BYTES;
++	msg.msg.pcmtask.param.setbuff.count = CALL_PERIODS;
++	ret = abox_call_ipc(abox, i, PCM_SET_BUFFER, &msg);
++	if (ret)
++		return ret;
++	msg.msg.pcmtask.param.hw_params.sample_rate = CALL_RATE;
++	msg.msg.pcmtask.param.hw_params.bit_depth = 16;
++	msg.msg.pcmtask.param.hw_params.channels = CALL_CHANNELS;
++	ret = abox_call_ipc(abox, i, PCM_PLTDAI_HW_PARAMS, &msg);
++	if (ret)
++		return ret;
++	memset(&msg, 0, sizeof(msg));
++	ret = abox_call_ipc(abox, i, PCM_PLTDAI_PREPARE, &msg);
++	if (ret)
++		return ret;
++	msg.msg.pcmtask.param.trigger = 1;
++	return abox_call_ipc(abox, i, PCM_PLTDAI_TRIGGER, &msg);
++}
++
++static void abox_call_dma_stop(struct abox *abox, int i)
++{
++	struct abox_ipc_msg msg = { };
++
++	abox_call_ipc(abox, i, PCM_PLTDAI_TRIGGER, &msg);
++	abox_call_ipc(abox, i, PCM_PLTDAI_HW_FREE, &msg);
++	abox_call_ipc(abox, i, PCM_PLTDAI_CLOSE, &msg);
++}
++
++/* RDMA4 -> mixer (SIFS0) -> UAIF0 -> NSRC1 -> SIFM1 -> WDMA2 */
++static void abox_call_route(struct abox *abox, bool on)
++{
++	mutex_lock(&abox->hw_lock);
++	abox_update(abox, ABOX_SPUS_CTRL0, SPUS_RDMA4,
++		    FIELD_PREP(SPUS_RDMA4, SPUS_ASRC |
++			       FIELD_PREP(SPUS_OUT, SPUS_OUT_SIFS0)));
++	abox_update(abox, ABOX_SPUM_CTRL0, SPUM_NSRC1,
++		    FIELD_PREP(SPUM_NSRC1, SPUM_ASRC));
++	/* the microphones reach the modem's side only during a call */
++	abox_update(abox, ABOX_ROUTE_CTRL1, ROUTE_NSRC1,
++		    FIELD_PREP(ROUTE_NSRC1, on ? ROUTE_NSRC_UAIF0 :
++					    ROUTE_RESERVED));
++	abox_update(abox, ABOX_SPUM_CTRL3, SPUM_SIFM1_FLUSH, SPUM_SIFM1_FLUSH);
++	mutex_unlock(&abox->hw_lock);
++}
++
++static void abox_call_stop(struct abox *abox)
++{
++	if (!voice)
++		return;
++
++	mutex_lock(&abox->call_lock);
++	if (abox->call) {
++		/* the uplink first, as the vendor's HAL does */
++		abox_call_dma_stop(abox, SNDRV_PCM_STREAM_CAPTURE);
++		abox_call_dma_stop(abox, SNDRV_PCM_STREAM_PLAYBACK);
++		abox_call_route(abox, false);
++		abox_call_resources(abox, false);
++		abox->call = false;
++		dev_info(abox->dev, "call audio off\n");
++		if (voice_log)
++			abox_dump_log(abox);
++	}
++	mutex_unlock(&abox->call_lock);
++}
++
++static int abox_call_start(struct abox *abox)
++{
++	int ret;
++
++	mutex_lock(&abox->call_lock);
++	if (abox->call) {
++		ret = -EBUSY;
++		goto out;
++	}
++	if (!abox->booted ||
++	    readl(abox->vss_status + VSS_MAGIC) != VSS_MAGIC_READY ||
++	    !readl(abox->vss_status + VSS_ACK)) {
++		dev_err(abox->dev, "the modem's voice firmware isn't running\n");
++		ret = -ENODEV;
++		goto out;
++	}
++	if (!abox->substream[SNDRV_PCM_STREAM_PLAYBACK] ||
++	    !abox->substream[SNDRV_PCM_STREAM_CAPTURE] ||
++	    abox->output != ABOX_OUTPUT_UAIF0) {
++		dev_err(abox->dev, "a call needs playback and capture open on the codec\n");
++		ret = -ENOTCONN;
++		goto out;
++	}
++
++	abox_call_resources(abox, true);
++	if (!abox->l2c_on) {	/* VSS sends silence without it */
++		ret = -EIO;
++		goto err;
++	}
++	abox_call_route(abox, true);
++	ret = abox_call_dma_start(abox, SNDRV_PCM_STREAM_PLAYBACK);
++	if (ret)
++		goto err_downlink;
++	ret = abox_call_dma_start(abox, SNDRV_PCM_STREAM_CAPTURE);
++	if (ret)
++		goto err_uplink;
++	abox->call = true;
++	dev_info(abox->dev, "call audio on\n");
++	goto out;
++
++err_uplink:
++	abox_call_dma_stop(abox, SNDRV_PCM_STREAM_CAPTURE);
++err_downlink:
++	abox_call_dma_stop(abox, SNDRV_PCM_STREAM_PLAYBACK);
++	abox_call_route(abox, false);
++err:
++	abox_call_resources(abox, false);
++	dev_err(abox->dev, "call audio: %d\n", ret);
++out:
++	mutex_unlock(&abox->call_lock);
++	return ret;
++}
++
++/*
++ * Bring-up interface: call audio runs while debugfs "exynos8895-abox/call" is
++ * open, so that it ends with the program that started it. To become a PCM.
++ */
++static int abox_call_fop_open(struct inode *inode, struct file *file)
++{
++	file->private_data = inode->i_private;
++	return abox_call_start(inode->i_private);
++}
++
++static int abox_call_fop_release(struct inode *inode, struct file *file)
++{
++	abox_call_stop(file->private_data);
++	return 0;
++}
++
++static const struct file_operations abox_call_fops = {
++	.owner		= THIS_MODULE,
++	.open		= abox_call_fop_open,
++	.release	= abox_call_fop_release,
++};
++
++/* the loudest sample in a call buffer: tells sound from silence */
++static int abox_call_peak(struct abox *abox, int i)
++{
++	const s16 *buf = abox->call_buf[i];
++	int n, peak = 0;
++
++	for (n = 0; n < CALL_PERIOD_BYTES * CALL_PERIODS / 2; n++)
++		peak = max(peak, abs(READ_ONCE(buf[n])));
++	return peak;
++}
++
++static int voice_status_show(struct seq_file *m, void *unused)
++{
++	struct abox *abox = m->private;
++	u32 vts = 0;
++
++	mutex_lock(&abox->hw_lock);
++	if (!abox->booted) {
++		seq_puts(m, "firmware stopped\n");
++		goto out;
++	}
++	regmap_read(abox->pmu, PMU_VTS_STATUS, &vts);
++	seq_printf(m, "modem voice firmware: magic %08x, ack %08x\n",
++		   readl(abox->vss_status + VSS_MAGIC),
++		   readl(abox->vss_status + VSS_ACK));
++	seq_printf(m, "cortex-a7: %u kHz (divider register %08x)\n",
++		   AUD_PLL_RATE / 1000 / abox->gear,
++		   readl(abox->cmu + CMU_DIV_PLL));
++	seq_printf(m, "int bus: %lu kHz\n", abox->bus_int ?
++		   READ_ONCE(abox->bus_int->previous_freq) / 1000 : 0);
++	seq_printf(m, "vts domain: %s\n",
++		   (vts & VTS_STATUS_ON) == VTS_STATUS_ON ? "on" : "off");
++	seq_printf(m, "l2 cache: %s\n", abox->l2c_on ? "on" : "off");
++	seq_printf(m, "call: %s\n", abox->call ? "on" : "off");
++	seq_printf(m, "downlink: status %08x, peak %d\n",
++		   readl(abox->sfr + abox_call_dma[0].status),
++		   abox_call_peak(abox, 0));
++	seq_printf(m, "uplink: status %08x, peak %d\n",
++		   readl(abox->sfr + abox_call_dma[1].status),
++		   abox_call_peak(abox, 1));
++out:
++	mutex_unlock(&abox->hw_lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(voice_status);
++
+ /**
+  * exynos8895_abox_set_output - choose the UAIF that plays the stream
+  * @dai: the ABOX DAI
+@@ -913,6 +1400,8 @@ static int abox_pcm_close(struct snd_soc_component *component,
+ 	struct abox *abox = snd_soc_component_get_drvdata(component);
+ 	struct abox_ipc_msg msg = { };
+ 
++	/* the call DMAs are clocked by this stream's UAIF */
++	abox_call_stop(abox);
+ 	abox_pcm_ipc(abox, substream->stream, PCM_PLTDAI_CLOSE, &msg);
+ 	abox->substream[substream->stream] = NULL;
+ 	return 0;
+@@ -1057,6 +1546,57 @@ static const struct snd_soc_component_driver abox_component = {
+ 	.pcm_new	= abox_pcm_new,
+ };
+ 
++/*
++ * Map the voice firmware's place in the CP's memory for the Calliope firmware.
++ * A magic word left over from before a warm reboot would make it start a voice
++ * firmware that isn't loaded: clear it, as the vendor driver does. So this
++ * driver has to be up before the CP starts.
++ */
++static int abox_map_vss(struct abox *abox)
++{
++	struct device_node *np;
++	struct resource res;
++	phys_addr_t vss;
++	dma_addr_t dma;
++	int i, ret;
++
++	np = of_find_compatible_node(NULL, NULL,
++				     "samsung,exynos8895-shannon-modem");
++	if (!np)
++		return -ENODEV;
++	ret = of_reserved_mem_region_to_resource(np, 0, &res);
++	of_node_put(np);
++	if (ret)
++		return ret;
++	if (resource_size(&res) < CP_VSS_OFFSET + VSS_SIZE)
++		return -EINVAL;
++	vss = res.start + CP_VSS_OFFSET;
++
++	abox->vss_status = devm_ioremap_wc(abox->dev, vss + VSS_STATUS_OFFSET,
++					   PAGE_SIZE);
++	if (!abox->vss_status)
++		return -ENOMEM;
++	if (readl(abox->vss_status + VSS_MAGIC))
++		dev_info(abox->dev, "clearing an old voice firmware magic\n");
++	writel(0, abox->vss_status + VSS_MAGIC);
++	writel(0, abox->vss_status + VSS_ACK);
++	readl(abox->vss_status + VSS_ACK);
++
++	for (i = 0; i < ARRAY_SIZE(abox_call_dma); i++) {
++		abox->call_buf[i] = dmam_alloc_coherent(abox->dev, CALL_BUF_SIZE,
++							&dma, GFP_KERNEL);
++		if (!abox->call_buf[i])
++			return -ENOMEM;
++		ret = abox_alias(abox, abox_call_dma[i].iova, dma, CALL_BUF_SIZE);
++		if (ret)
++			return ret;
++	}
++
++	dev_info(abox->dev, "voice firmware memory at %pa\n", &vss);
++	return abox_map(abox, IOVA_VSS_FIRMWARE, vss, VSS_SIZE,
++			IOMMU_READ | IOMMU_WRITE);
++}
++
+ static int abox_setup_memory(struct abox *abox)
+ {
+ 	struct device *dev = abox->dev;
+@@ -1072,15 +1612,21 @@ static int abox_setup_memory(struct abox *abox)
+ 					 &abox->dram_phys, GFP_KERNEL);
+ 	abox->iva = dmam_alloc_coherent(dev, IVA_FIRMWARE_SIZE,
+ 					&abox->iva_phys, GFP_KERNEL);
+-	vss = dmam_alloc_coherent(dev, VSS_SIZE, &vss_dma, GFP_KERNEL);
+-	if (!abox->dram || !abox->iva || !vss)
++	if (!abox->dram || !abox->iva)
+ 		return -ENOMEM;
+ 
+ 	ret = abox_alias(abox, IOVA_DRAM_FIRMWARE, abox->dram_phys,
+ 			 DRAM_FIRMWARE_SIZE);
+ 	ret = ret ?: abox_alias(abox, IOVA_IVA_FIRMWARE, abox->iva_phys,
+ 				IVA_FIRMWARE_SIZE);
+-	ret = ret ?: abox_alias(abox, IOVA_VSS_FIRMWARE, vss_dma, VSS_SIZE);
++	if (!ret && voice) {
++		ret = abox_map_vss(abox);
++	} else if (!ret) {
++		vss = dmam_alloc_coherent(dev, VSS_SIZE, &vss_dma, GFP_KERNEL);
++		if (!vss)
++			return -ENOMEM;
++		ret = abox_alias(abox, IOVA_VSS_FIRMWARE, vss_dma, VSS_SIZE);
++	}
+ 	ret = ret ?: abox_map(abox, IOVA_DUMP_BUFFER, DUMP_PHYS, DUMP_SIZE,
+ 			      IOMMU_READ | IOMMU_WRITE);
+ 	/* the firmware also reads the PMU and the chip id directly */
+@@ -1298,6 +1844,11 @@ static int abox_suspend(struct device *dev)
+ 		dev_info(dev, "a PCM is open, not suspending\n");
+ 		return -EBUSY;
+ 	}
++	/* a firmware restart with VSS connected to the CP is untested */
++	if (voice) {
++		dev_info(dev, "voice=1, not suspending\n");
++		return -EBUSY;
++	}
+ 	mutex_lock(&abox->hw_lock);
+ 	if (abox->booted) {
+ 		abox->suspended = true;
+@@ -1386,6 +1937,52 @@ static struct device *abox_find_dev(struct device *dev, const char *prop,
+ 	return &pdev->dev;
+ }
+ 
++static void abox_voice_cancel(void *data)
++{
++	struct abox *abox = data;
++
++	cancel_work_sync(&abox->voice_work);
++	if (abox->bus_int)
++		dev_pm_qos_remove_request(&abox->int_qos);
++}
++
++static void abox_debugfs_remove(void *data)
++{
++	debugfs_remove_recursive(data);
++}
++
++static int abox_voice_init(struct abox *abox)
++{
++	struct device_node *np;
++	struct devfreq *devfreq;
++	int ret;
++
++	mutex_init(&abox->call_lock);
++	spin_lock_init(&abox->voice_lock);
++	init_completion(&abox->l2c_done);
++	INIT_WORK(&abox->voice_work, abox_voice_work);
++	abox->gear = GEAR_DEFAULT;
++	if (!voice)
++		return 0;
++
++	/* to become an interconnect path in the device tree */
++	np = of_find_node_by_path("/bus-int");
++	devfreq = np ? devfreq_get_devfreq_by_node(np) : ERR_PTR(-ENODEV);
++	of_node_put(np);
++	if (PTR_ERR_OR_ZERO(devfreq) == -EPROBE_DEFER)
++		return -EPROBE_DEFER;
++	if (IS_ERR(devfreq)) {
++		dev_warn(abox->dev, "no INT bus, calls at 590 MHz at most\n");
++	} else {
++		ret = dev_pm_qos_add_request(devfreq->dev.parent, &abox->int_qos,
++					     DEV_PM_QOS_MIN_FREQUENCY, 0);
++		if (ret < 0)
++			return ret;
++		abox->bus_int = devfreq;
++	}
++	return devm_add_action_or_reset(abox->dev, abox_voice_cancel, abox);
++}
++
+ static int abox_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1445,6 +2042,10 @@ static int abox_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = abox_voice_init(abox);
++	if (ret)
++		return dev_err_probe(dev, ret, "voice setup\n");
++
+ 	ret = abox_setup_memory(abox);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "memory setup\n");
+@@ -1466,8 +2067,16 @@ static int abox_probe(struct platform_device *pdev)
+ 	abox_configure(abox);
+ 	abox->booted = true;
+ 
+-	return devm_snd_soc_register_component(dev, &abox_component,
+-					       &abox_dai, 1);
++	ret = devm_snd_soc_register_component(dev, &abox_component,
++					      &abox_dai, 1);
++	if (ret || !voice)
++		return ret;
++
++	abox->debugfs = debugfs_create_dir("exynos8895-abox", NULL);
++	debugfs_create_file("call", 0600, abox->debugfs, abox, &abox_call_fops);
++	debugfs_create_file("voice", 0400, abox->debugfs, abox,
++			    &voice_status_fops);
++	return devm_add_action_or_reset(dev, abox_debugfs_remove, abox->debugfs);
+ }
+ 
+ static const struct of_device_id abox_of_match[] = {

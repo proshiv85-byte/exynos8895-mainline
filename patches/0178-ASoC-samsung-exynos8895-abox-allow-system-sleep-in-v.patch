@@ -1,0 +1,65 @@
+From bc1d3b84fc7509fe09fbe9aa90cc2017cb2bfd00 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 16:41:13 +0000
+Subject: [PATCH 178/180] ASoC: samsung: exynos8895-abox: allow system sleep in
+ voice mode
+
+Voice mode refused every system sleep, as restarting the firmware with the
+CP running was untested. The vendor driver does just that: it stops the
+firmware before the sleep and starts it afterwards, and the voice firmware
+starts again by itself from the CP's magic word.
+
+Do the same after dropping the L2 cache and the clock requests. A call still
+keeps the system awake.
+
+Tested on a Galaxy S8: 25 of 25 suspend-to-idle cycles in voice mode, and
+calls with sound afterwards.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ sound/soc/samsung/exynos8895-abox.c | 24 ++++++++++++++++++++----
+ 1 file changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/sound/soc/samsung/exynos8895-abox.c b/sound/soc/samsung/exynos8895-abox.c
+index 02f2b355a..d7bb47be0 100644
+--- a/sound/soc/samsung/exynos8895-abox.c
++++ b/sound/soc/samsung/exynos8895-abox.c
+@@ -385,7 +385,7 @@ static const struct {
+ 
+ static bool voice;
+ module_param(voice, bool, 0444);
+-MODULE_PARM_DESC(voice, "voice calls: share the modem's voice firmware memory with the A-Box (experimental, blocks system sleep)");
++MODULE_PARM_DESC(voice, "voice calls: share the modem's voice firmware memory with the A-Box (experimental)");
+ 
+ static unsigned int gear_min = 2;
+ module_param(gear_min, uint, 0644);
+@@ -1844,10 +1844,26 @@ static int abox_suspend(struct device *dev)
+ 		dev_info(dev, "a PCM is open, not suspending\n");
+ 		return -EBUSY;
+ 	}
+-	/* a firmware restart with VSS connected to the CP is untested */
+ 	if (voice) {
+-		dev_info(dev, "voice=1, not suspending\n");
+-		return -EBUSY;
++		if (abox->call) {
++			dev_info(dev, "in a call, not suspending\n");
++			return -EBUSY;
++		}
++		/*
++		 * As the vendor driver: drop the L2 cache and the clock
++		 * requests. The CP's magic word stays, so VSS starts by itself
++		 * with the firmware after the sleep.
++		 */
++		spin_lock_irq(&abox->voice_lock);
++		memset(abox->gear_req, 0, sizeof(abox->gear_req));
++		abox->gear_reply = false;
++		abox->l2c_fw = false;
++		abox->l2c_call = false;
++		spin_unlock_irq(&abox->voice_lock);
++		schedule_work(&abox->voice_work);
++		flush_work(&abox->voice_work);
++		if (abox->l2c_on)
++			return -EBUSY;
+ 	}
+ 	mutex_lock(&abox->hw_lock);
+ 	if (abox->booted) {
